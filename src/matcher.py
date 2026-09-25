@@ -358,5 +358,8 @@ if __name__ == "__main__":
     version = sys.argv[1] if len(sys.argv) > 1 else "v1"
     if version == "v0":
         run_baseline_0()
+    elif version == "v2":
+        from blocking import run_blocking_baseline
+        run_blocking_baseline()
     else:
         run_baseline_1()
