@@ -63,5 +63,41 @@ Chronological record of meaningful project milestones, decisions, and state tran
 - Top feature by gain: `addr_token_set_ratio` (gain 3.6M, ~10× higher than next feature).
 - Artifacts: `models/lgbm_pairwise.txt`, `outputs/train_pair_features.parquet`, `outputs/phase6_threshold_tuning_report.json`, `outputs/phase6_error_report.json`, `outputs/phase6_error_samples.json`, `outputs/phase6_feature_importance.json`.
 
-### [Pending] Milestone 7: Phase 7 — Submission File Generation
-- Generate `candidate_pairs.tsv` + `matching_results.tsv` for test data using model at T*=0.56.
+### [2026-09-26] Milestone 7: Phase 7 — High-Precision Blocking v2, Features v2 & LightGBM Retraining
+- Addressed official competition evaluation constraint: smaller candidate sets per Source 1 entity are directly ranked higher.
+- Diagnosed 83,078 missed pairs from Union 1; implemented targeted, compact blocking passes in DuckDB (`src/blocking_v2.py`):
+  - Pass H (Address Rare-Token Inverted Index, DF <= 30): 110,583 pairs, 17.43% standalone recall.
+  - Pass I (PIN/ZIP Numeric Anchor 5-6 digits, DF <= 200): 150,578 pairs, 4.65% standalone recall.
+  - Pass J (Selective Core-Name Sorted Token, DF <= 50, len >= 5): 223,470 pairs, 42.86% standalone recall.
+- Evaluated Union 2 (Passes C + D + E + F + H + I + J):
+  - Candidate Recall: **69.70%** (+17.61 pp over Union 1's 52.09%), capturing **120,871 true matches** (+30,535 recovered).
+  - Total Candidates: **1,461,447 pairs** (Mean: 29.9 / S1, Median: 14, P95: 105, Max: 541).
+  - Incremental true match density: **8.93%** (nearly 1 in 11 new pairs is a true match).
+  - Runtime: 32.2s in DuckDB.
+- Pairwise Features v2 (`src/features_v2.py`):
+  - Extracted 44 features (17 name, 17 address, 2 metadata, 8 provenance flags + count) on 1,461,447 pairs in 77.6s.
+  - 0 nulls, 0 NaNs, strict validation split isolation verified.
+- Retrained LightGBM Model v2 (`src/train_lgbm_v2.py`):
+  - Generated 1,493,715 training candidates across 49,999 training S1 entities (isolated from validation).
+  - Trained GBDT with 90/10 S1-level split; early stopping at iteration 1,346 with binary logloss = 0.016571.
+- Threshold Optimization (`src/tune_threshold_v2.py`):
+  - Swept thresholds T ∈ [0.30, 0.90] with step 0.02 over 1.46M validation candidates.
+  - **Optimal threshold: T* = 0.74  |  Macro F0.5 = 0.8066** (+0.1105 / +11.05 pp gain over Phase 6's 0.6961!).
+  - **Macro Precision = 0.8936** (+8.14 pp over 0.8122).
+  - **Macro Recall = 0.6583** (+20.12 pp over 0.4571).
+  - Segment breakdown: US Macro F0.5 = 0.8353 (+10.56 pp), India Macro F0.5 = 0.7637 (+11.80 pp).
+  - Top features by gain: `addr_token_set_ratio` (gain 4.2M), `addr_token_jaccard` (gain 486k), `name_partial_ratio` (gain 303k).
+- Artifacts:
+  - `outputs/val_candidate_pairs_v3.tsv`
+  - `outputs/blocking_v2_report.json`
+  - `outputs/val_pair_features_v2.parquet` (52.68 MB)
+  - `outputs/train_pair_features_v2.parquet` (65 MB)
+  - `models/lgbm_pairwise_v2.txt` & `models/lgbm_pairwise_v2.pkl`
+  - `outputs/phase7_threshold_tuning_report.json`
+  - `outputs/phase7_feature_importance.json`
+
+### [Pending] Milestone 8: Test Inference & Final Submission Generation
+- Apply Union 2 blocking to test set (`test_source1.tsv` vs `test_source2.tsv` + `test_source3.tsv`).
+- Extract 44 pairwise features and score with `models/lgbm_pairwise_v2.txt` at T* = 0.74.
+- Generate and validate `candidate_pairs.tsv` and `matching_results.tsv` matching format rules.
+
