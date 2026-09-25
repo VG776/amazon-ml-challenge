@@ -52,5 +52,16 @@ Chronological record of meaningful project milestones, decisions, and state tran
 - Artifacts: `outputs/val_pair_features.parquet` (36.62 MB), `outputs/phase5_feature_report.json`, `outputs/phase5_feature_sample.csv`, `outputs/val_candidate_pairs_v2_2.tsv`.
 - Pinned `lightgbm>=4.0.0` in `requirements.txt`.
 
-### [Pending] Milestone 6: Phase 6 — Pairwise LightGBM Training & Threshold Optimization
-- Ready for execution on `feature/saatwik` branch.
+### [2026-09-26] Milestone 6: Phase 6 — Pairwise LightGBM Training & Threshold Optimization
+- Created `src/train_lgbm.py`: S1-isolated training split (49,999 entities, seed=123), Union 1 blocking, 41-feature extraction, LightGBM training.
+- Training set: 1,156,771 candidate pairs, 89,484 positives (7.74%), 1:11.92 class ratio.
+- Model: LightGBM, 698 trees (early stopping at 50 rounds), binary_logloss=0.014597.
+- Created `src/tune_threshold.py`: threshold sweep T∈[0.30,0.90] step=0.02 on the 50k held-out val set.
+- **Optimal threshold: T*=0.56  |  Macro F0.5=0.6961** (Macro P=0.8149, Macro R=0.5190).
+- Micro Precision=0.9778, Micro Recall=0.4934. Singleton Accuracy=0.9574. Predicted matches=87,506.
+- Country breakdown: US Macro F0.5=0.7436, India Macro F0.5=0.6250.
+- Top feature by gain: `addr_token_set_ratio` (gain 3.6M, ~10× higher than next feature).
+- Artifacts: `models/lgbm_pairwise.txt`, `outputs/train_pair_features.parquet`, `outputs/phase6_threshold_tuning_report.json`, `outputs/phase6_error_report.json`, `outputs/phase6_error_samples.json`, `outputs/phase6_feature_importance.json`.
+
+### [Pending] Milestone 7: Phase 7 — Submission File Generation
+- Generate `candidate_pairs.tsv` + `matching_results.tsv` for test data using model at T*=0.56.

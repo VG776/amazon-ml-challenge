@@ -485,16 +485,17 @@ At the current checkpoint:
 - Baseline 2.1: complete
 - Baseline 2.2: complete
 - Phase 5 features: complete
-- Phase 6 LightGBM: next
-- Threshold tuning: pending
-- Final candidate filtering: pending
+- Phase 6 LightGBM (Macro F0.5=0.6961 at T*=0.56): complete
+- Phase 7 submission generation: next
+- Submission validation: pending
 - Submission: pending
 
-The next documentation milestone is Phase 6 model training.
+The next documentation milestone is Phase 7 submission generation.
 
-When Phase 6 finishes, update:
+When Phase 7 finishes, update:
 - `HANDOFF.md`
-- `Documentation_template.md`
 - `GPT-CHANGELOG.md`
 
-Do not rewrite the historical blocking results.
+Record the leaderboard score against the local Macro F0.5 of 0.6961 to assess test distribution shift.
+
+Do not rewrite the historical blocking or model results.

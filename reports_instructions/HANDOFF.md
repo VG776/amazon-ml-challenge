@@ -62,18 +62,16 @@ Completed:
 - Baseline 2.1 sorted-token blocking
 - Baseline 2.2 advanced blocking
 - Phase 5 pairwise feature engineering
+- Phase 6 LightGBM training (Macro F0.5=0.6961 at T*=0.56)
 
 Not yet completed:
-- LightGBM training
-- Threshold tuning for Macro F0.5
-- Final candidate post-filtering
-- Final `candidate_pairs.tsv`
-- Final `matching_results.tsv`
+- Final candidate post-filtering → `candidate_pairs.tsv`
+- Final `matching_results.tsv` generation
 - Submission validation
 - Competition submission
 - Final documentation package
 
-The next task is Phase 6: train and evaluate a pairwise LightGBM classifier using the Phase 5 feature dataset.
+The next task is Phase 7: generate the final submission files (`candidate_pairs.tsv` + `matching_results.tsv`) using the trained LightGBM model at T*=0.56.
 
 ---
 
@@ -569,46 +567,105 @@ If the existing 50k split is the only held-out set, create a separate training-S
 
 ---
 
-# 14. Immediate Next Task — Phase 6
+# 14. Phase 6 — Pairwise LightGBM Classifier
 
-Train a pairwise LightGBM classifier.
+Completed.
 
-Expected flow:
+## Training
+
+Script: `src/train_lgbm.py`
+
+Training S1 entities: 49,999 (disjoint from validation, seed=123, 29,989 US / 20,010 India / 2,792 singletons)
+
+Candidate pairs generated: 1,156,771 (Union 1: C+D+E+F)
+
+True training pairs: 89,484 (7.74% positive rate, 1:11.92 ratio)
+
+Internal train/val split: 90% / 10% of training S1 entities (S1-level, no leakage)
+
+Model: LightGBM binary classifier, 698 trees, learning_rate=0.05, num_leaves=63, scale_pos_weight=1.0
+
+Early stopping: 50 rounds on binary_logloss
+
+Best internal val logloss: 0.014597
+
+Artifacts:
+- `models/lgbm_pairwise.txt`
+- `models/lgbm_pairwise.pkl`
+- `outputs/train_pair_features.parquet` (47.3 MB)
+- `outputs/phase6_feature_importance.json`
+
+Top features by gain:
+1. addr_token_set_ratio: 3,627,860
+2. addr_token_jaccard: 375,208
+3. addr_cand_len: 104,761
+4. name_token_set_ratio: 82,565
+5. addr_len_ratio: 70,700
+
+## Threshold Tuning
+
+Script: `src/tune_threshold.py`
+
+Validation set: 50,000 S1 entities, 1,119,587 candidate pairs (Union 1)
+
+Threshold sweep: T ∈ [0.30, 0.90], step=0.02
+
+Optimal threshold: T* = 0.56
+
+Validation results at T*=0.56:
+- Macro F0.5: 0.6961
+- Macro Precision: 0.8149
+- Macro Recall: 0.5190
+- Micro Precision: 0.9778
+- Micro Recall: 0.4934
+- Singleton Accuracy: 0.9574 (2,672 / 2,791 singletons correctly empty)
+- Predicted matches: 87,506
+
+Country breakdown at T*=0.56:
+- US: Macro F0.5=0.7436, Macro P=0.8621, Macro R=0.5572
+- India: Macro F0.5=0.6250, Macro P=0.7441, Macro R=0.4617
+
+Artifacts:
+- `outputs/phase6_threshold_tuning_report.json`
+- `outputs/phase6_error_report.json`
+- `outputs/phase6_error_samples.json`
+
+## Interpretation
+
+Address similarity dominates model decisions (addr_token_set_ratio gain ~10× larger than any name feature), consistent with Phase 5 correlation analysis.
+
+US recall (55.7%) is significantly higher than India recall (46.2%). This is expected: Indian business names have more script diversity and token-order variation not fully captured by current blocking.
+
+Singleton accuracy of 95.7% is solid but 119/2,791 singletons (~4.3%) were incorrectly predicted as matches — these are false merges. Monitor this at submission.
+
+## Immediate Next Task — Phase 7
+
+Generate final submission files.
 
 ```text
-Training S1 entities
+Load full test S1 entities
     ↓
-Candidate generation
+Run Union 1 blocking (C+D+E+F) on test data
     ↓
-Pairwise features
+Extract 41 pairwise features
     ↓
-Hard negatives from actual candidates
+Score with models/lgbm_pairwise.txt at T*=0.56
     ↓
-LightGBM
+Generate candidate_pairs.tsv (blocked candidates)
     ↓
-Score held-out 50k validation candidates
+Generate matching_results.tsv (predicted matches)
     ↓
-Threshold probabilities
+Validate submission format
     ↓
-Optimize Macro F0.5
+Submit
 ```
 
-Requirements:
-
-- Use actual candidate negatives, not random unrelated pairs.
-- Preserve S1-level isolation.
-- Handle the ~1:11.39 class imbalance appropriately.
-- Do not optimize accuracy.
-- Do not optimize ordinary F1.
-- Optimize the competition's Macro F0.5.
-- Evaluate singleton behavior separately.
-- Evaluate S2 vs S3.
-- Evaluate US vs India.
-- Inspect false positives and false negatives.
-- Check whether the model is learning address similarity appropriately.
-- Compare Union 1 against Union 3 later if useful.
-
-Do not jump to embeddings/LLMs until classical features + LightGBM have been measured.
+Key constraints:
+- `matching_results.tsv` must be a strict subset of `candidate_pairs.tsv`.
+- One row per S1 entity; empty string for no matches.
+- No cross-S1-duplicate target IDs within a row.
+- France appears only in test — no ground truth. The classifier will extrapolate.
+- Do not change T* without re-evaluating on the validation set.
 
 ---
 
@@ -737,22 +794,17 @@ Do not:
 
 If continuing tomorrow, start here:
 
-**Current checkpoint: Phase 5 COMPLETE.**
+**Current checkpoint: Phase 6 COMPLETE.**
 
 First inspect:
-- `outputs/phase5_feature_report.json`
-- `outputs/val_pair_features.parquet`
-- `src/features.py`
-- existing blocking/evaluation code
+- `outputs/phase6_threshold_tuning_report.json` — full sweep results
+- `outputs/phase6_error_report.json` — country/source breakdown at T*
+- `outputs/phase6_error_samples.json` — top-10 FP / top-10 FN
+- `outputs/phase6_feature_importance.json` — LightGBM feature gain ranking
+- `models/lgbm_pairwise.txt` — portable model (load with `lgb.Booster(model_file=...)`)
 
-Then implement Phase 6 with strict S1-level train/validation isolation.
+The immediate task is Phase 7: generate `candidate_pairs.tsv` and `matching_results.tsv` for submission.
 
-Do not change the blocking system before establishing a LightGBM baseline.
+Do not retrain the model or change T* before generating the first submission.
 
-The immediate question to answer is:
-
-> Can the 41 current pairwise features distinguish true matches from the 1.03M realistic hard negatives well enough to produce a high Macro F0.5?
-
-If yes, proceed to threshold optimization and final candidate filtering.
-
-If no, inspect model errors before adding complexity.
+Use `src/train_lgbm.py` for retraining if needed. Use `src/tune_threshold.py` to re-evaluate any threshold change.
