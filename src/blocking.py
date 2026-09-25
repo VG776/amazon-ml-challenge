@@ -1208,12 +1208,14 @@ def run_blocking_baseline_2_2():
         json.dump(collisions_data, f, indent=2)
     print(f"Saved collision report to {collision_json_path}")
 
-    # 12. Generate outputs/val_candidate_pairs_v2_2.tsv using the best union (Union 3)
+    # 12. Generate outputs/val_candidate_pairs_v2_2.tsv using the PRIMARY union (Union 1 = C+D+E+F)
+    # Per HANDOFF.md decision: Union 1 (52.09% recall, 1.12M candidates) is primary.
+    # Union 3 adds only +1.65pp recall for +411K candidates (0.6% efficiency) - poor tradeoff.
     val_cand_pairs_path = OUTPUT_DIR / "val_candidate_pairs_v2_2.tsv"
     cand_agg = con.execute("""
         WITH grouped AS (
             SELECT s1_id, string_agg(cand_id, ',' ORDER BY cand_id) AS cand_list
-            FROM union_3_cdefgh
+            FROM union_1_cdef
             GROUP BY s1_id
         )
         SELECT v.entity_id AS source1_entity_id, COALESCE(g.cand_list, '') AS candidate_entity_ids
