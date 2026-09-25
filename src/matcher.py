@@ -361,5 +361,14 @@ if __name__ == "__main__":
     elif version == "v2":
         from blocking import run_blocking_baseline
         run_blocking_baseline()
+    elif version == "v2.1":
+        from blocking import run_blocking_baseline_2_1
+        run_blocking_baseline_2_1()
+    elif version == "v2.2":
+        from blocking import run_blocking_baseline_2_2
+        run_blocking_baseline_2_2()
+    elif version in ("features", "phase5"):
+        from features import generate_candidate_features_cdef
+        generate_candidate_features_cdef()
     else:
         run_baseline_1()

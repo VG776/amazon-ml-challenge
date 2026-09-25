@@ -160,3 +160,28 @@ def duckdb_clean_addr_v1(col: str) -> str:
     s9 = f"REGEXP_REPLACE({s8}, '\\bparkway\\b', 'pkwy', 'g')"
     s10 = f"REGEXP_REPLACE({s9}, '\\bhighway\\b', 'hwy', 'g')"
     return f"TRIM(REGEXP_REPLACE({s10}, '\\s+', ' ', 'g'))"
+
+
+# ---------------------------------------------------------------------------
+# BASELINE 2.1: SORTED-TOKEN KEY FUNCTIONS
+# ---------------------------------------------------------------------------
+
+def sorted_token_key(text: Optional[str]) -> str:
+    """
+    Takes whitespace-separated normalized text, sorts tokens alphabetically,
+    preserves duplicate tokens, and rejoins with a single space.
+    """
+    if not text:
+        return ""
+    tokens = text.split()
+    tokens.sort()
+    return " ".join(tokens)
+
+
+def duckdb_sorted_token_expr(col: str) -> str:
+    """
+    In-engine DuckDB SQL expression for alphabetical token sorting.
+    Preserves duplicate tokens.
+    """
+    return f"CASE WHEN {col} IS NULL OR TRIM({col}) = '' THEN '' ELSE array_to_string(list_sort(string_split(TRIM({col}), ' ')), ' ') END"
+
