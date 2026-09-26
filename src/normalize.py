@@ -185,3 +185,121 @@ def duckdb_sorted_token_expr(col: str) -> str:
     """
     return f"CASE WHEN {col} IS NULL OR TRIM({col}) = '' THEN '' ELSE array_to_string(list_sort(string_split(TRIM({col}), ' ')), ' ') END"
 
+
+# ---------------------------------------------------------------------------
+# ADVANCED BLOCKING HELPERS (Phase 7 blocking improvements)
+# ---------------------------------------------------------------------------
+
+# Legal suffixes to strip for core-name key (more aggressive than normalization)
+_LEGAL_SUFFIX_PATTERN = re.compile(
+    r'\b(pvt|private|pub|public|ltd|limited|corp|corporation|inc|incorporated|'
+    r'co|company|llc|pllc|llp|lp|pc|plc|lpa|pa|na|nv|bv|gmbh|ag|sa|sl|srl|'
+    r'pty|ent|enterprises|enterprise|holdings|holding|group|grp|solutions|services|'
+    r'associates|partners|international|intl|industries|industry|consulting|'
+    r'consultants|technologies|technology|tech|management|mgmt|ventures|venture)\b',
+    re.IGNORECASE
+)
+
+# Website/domain pattern: strip .com/.net/.org/.in etc. and surrounding noise
+_WEBSITE_PATTERN = re.compile(
+    r'(www\.)?([a-z0-9\-]+)\.(com|net|org|in|co|io|biz|info|gov|edu|us|uk|au)(/\S*)?',
+    re.IGNORECASE
+)
+
+
+def extract_core_name(norm_name: str) -> str:
+    """
+    Strips all legal suffixes from a normalized name to get the 'core' business name.
+    Used for blocking only — never replaces the stored normalized name.
+    Handles website-only names by stripping domain extension.
+    """
+    if not norm_name:
+        return ""
+    # If name looks like a website, extract the domain stem
+    m = _WEBSITE_PATTERN.search(norm_name)
+    if m:
+        norm_name = m.group(2).replace('-', ' ')
+    # Strip legal suffixes
+    core = _LEGAL_SUFFIX_PATTERN.sub('', norm_name)
+    core = " ".join(core.split())
+    # Must be at least 3 chars to be useful
+    return core if len(core) >= 3 else norm_name
+
+
+def strip_website_to_core(text: Optional[str]) -> str:
+    """
+    If a business name is a website URL, extract the domain stem as the name.
+    E.g. 'boltonsterlingchicago.com' -> 'boltonsterlingchicago'
+    Returns original text if not a website.
+    """
+    if not text:
+        return ""
+    norm = strip_accents(text).lower().strip()
+    m = _WEBSITE_PATTERN.search(norm)
+    if m:
+        return m.group(2).replace('-', ' ').replace('.', ' ')
+    return norm
+
+
+def extract_numeric_anchors(text: Optional[str]) -> list:
+    """
+    Extracts 4-6 digit numeric sequences from an address.
+    These represent: US ZIP codes (5-digit), India PIN codes (6-digit),
+    street numbers, flat/plot numbers — all strong location anchors.
+    Returns list of numeric strings.
+    """
+    if not text:
+        return []
+    # Extract all 4-6 digit sequences
+    nums = re.findall(r'\b(\d{4,6})\b', text)
+    # Filter out years (1900-2026) which are noise
+    return [n for n in nums if not (1900 <= int(n) <= 2026)]
+
+
+def duckdb_core_name_expr(col: str) -> str:
+    """
+    DuckDB SQL expression that strips common legal suffixes from a normalized name.
+    Used for the core-name blocking pass.
+    Returns the stripped name; if empty after stripping, returns original.
+    """
+    # Chain REGEXP_REPLACE calls to strip legal suffixes
+    suffixes = [
+        r'\bpvt\b', r'\bprivate\b', r'\bpub\b', r'\bpublic\b',
+        r'\bltd\b', r'\blimited\b', r'\bcorp\b', r'\bcorporation\b',
+        r'\binc\b', r'\bincorporated\b', r'\bco\b', r'\bcompany\b',
+        r'\bllc\b', r'\bpllc\b', r'\bllp\b', r'\blp\b', r'\bpc\b',
+        r'\bplc\b', r'\bpa\b', r'\bpty\b', r'\bent\b',
+        r'\benterprises?\b', r'\bholdings?\b', r'\bgroup\b',
+        r'\bsolutions\b', r'\bservices\b', r'\bassociates\b',
+        r'\bpartners\b', r'\binternational\b', r'\bindustries?\b',
+        r'\bconsulting\b', r'\btechnologies\b', r'\btech\b',
+        r'\bmanagement\b', r'\bventures?\b',
+    ]
+    expr = col
+    for suffix in suffixes:
+        expr = f"REGEXP_REPLACE({expr}, '{suffix}', '', 'g')"
+    # Collapse whitespace and trim
+    expr = f"TRIM(REGEXP_REPLACE({expr}, '\\\\s+', ' ', 'g'))"
+    # If result is empty or too short, fall back to original col
+    return f"CASE WHEN LENGTH({expr}) >= 3 THEN {expr} ELSE {col} END"
+
+
+def duckdb_numeric_anchor_expr(col: str) -> str:
+    """
+    DuckDB SQL expression that extracts 4-6 digit numeric sequences from an address,
+    filtered to exclude years (1900-2026), joined as a single string key.
+    Returns empty string if no such anchor exists.
+    """
+    # Extract first 4-6 digit sequence that is not a year
+    # Strategy: unnest all matches, filter years, take first one
+    return (
+        f"COALESCE(("
+        f"  SELECT STRING_AGG(m, '-') "
+        f"  FROM ("
+        f"    SELECT UNNEST(regexp_extract_all(COALESCE({col}, ''), '\\\\b(\\\\d{{4,6}})\\\\b', 1)) AS m"
+        f"  ) sub "
+        f"  WHERE CAST(m AS INTEGER) < 1900 OR CAST(m AS INTEGER) > 2026"
+        f"  LIMIT 3"
+        f"), '')"
+    )
+

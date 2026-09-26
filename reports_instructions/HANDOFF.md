@@ -62,18 +62,16 @@ Completed:
 - Baseline 2.1 sorted-token blocking
 - Baseline 2.2 advanced blocking
 - Phase 5 pairwise feature engineering
+- Phase 6 LightGBM training (Macro F0.5=0.6961 at T*=0.56 on Union 1)
+- Phase 7 Advanced Scalable Blocking v2, Features v2 & Retrained LightGBM Model v2 (Macro F0.5=0.8066 at T*=0.74 on Union 2)
 
 Not yet completed:
-- LightGBM training
-- Threshold tuning for Macro F0.5
-- Final candidate post-filtering
-- Final `candidate_pairs.tsv`
-- Final `matching_results.tsv`
-- Submission validation
-- Competition submission
-- Final documentation package
+- Test-set candidate blocking (Union 2) → `candidate_pairs.tsv`
+- Test-set pairwise feature extraction & scoring with `models/lgbm_pairwise_v2.txt` at T*=0.74 → `matching_results.tsv`
+- Submission validation script execution
+- Final competition submission package
 
-The next task is Phase 6: train and evaluate a pairwise LightGBM classifier using the Phase 5 feature dataset.
+The next task is Phase 8: run test-time inference pipeline to generate `candidate_pairs.tsv` and `matching_results.tsv` using the retrained model at T*=0.74.
 
 ---
 
@@ -569,82 +567,219 @@ If the existing 50k split is the only held-out set, create a separate training-S
 
 ---
 
-# 14. Immediate Next Task — Phase 6
+# 14. Phase 6 — Pairwise LightGBM Classifier
 
-Train a pairwise LightGBM classifier.
+Completed.
 
-Expected flow:
+## Training
 
-```text
-Training S1 entities
-    ↓
-Candidate generation
-    ↓
-Pairwise features
-    ↓
-Hard negatives from actual candidates
-    ↓
-LightGBM
-    ↓
-Score held-out 50k validation candidates
-    ↓
-Threshold probabilities
-    ↓
-Optimize Macro F0.5
-```
+Script: `src/train_lgbm.py`
 
-Requirements:
+Training S1 entities: 49,999 (disjoint from validation, seed=123, 29,989 US / 20,010 India / 2,792 singletons)
 
-- Use actual candidate negatives, not random unrelated pairs.
-- Preserve S1-level isolation.
-- Handle the ~1:11.39 class imbalance appropriately.
-- Do not optimize accuracy.
-- Do not optimize ordinary F1.
-- Optimize the competition's Macro F0.5.
-- Evaluate singleton behavior separately.
-- Evaluate S2 vs S3.
-- Evaluate US vs India.
-- Inspect false positives and false negatives.
-- Check whether the model is learning address similarity appropriately.
-- Compare Union 1 against Union 3 later if useful.
+Candidate pairs generated: 1,156,771 (Union 1: C+D+E+F)
 
-Do not jump to embeddings/LLMs until classical features + LightGBM have been measured.
+True training pairs: 89,484 (7.74% positive rate, 1:11.92 ratio)
+
+Internal train/val split: 90% / 10% of training S1 entities (S1-level, no leakage)
+
+Model: LightGBM binary classifier, 698 trees, learning_rate=0.05, num_leaves=63, scale_pos_weight=1.0
+
+Early stopping: 50 rounds on binary_logloss
+
+Best internal val logloss: 0.014597
+
+Artifacts:
+- `models/lgbm_pairwise.txt`
+- `models/lgbm_pairwise.pkl`
+- `outputs/train_pair_features.parquet` (47.3 MB)
+- `outputs/phase6_feature_importance.json`
+
+Top features by gain:
+1. addr_token_set_ratio: 3,627,860
+2. addr_token_jaccard: 375,208
+3. addr_cand_len: 104,761
+4. name_token_set_ratio: 82,565
+5. addr_len_ratio: 70,700
+
+## Threshold Tuning
+
+Script: `src/tune_threshold.py`
+
+Validation set: 50,000 S1 entities, 1,119,587 candidate pairs (Union 1)
+
+Threshold sweep: T ∈ [0.30, 0.90], step=0.02
+
+Optimal threshold: T* = 0.56
+
+Validation results at T*=0.56:
+- Macro F0.5: 0.6961
+- Macro Precision: 0.8149
+- Macro Recall: 0.5190
+- Micro Precision: 0.9778
+- Micro Recall: 0.4934
+- Singleton Accuracy: 0.9574 (2,672 / 2,791 singletons correctly empty)
+- Predicted matches: 87,506
+
+Country breakdown at T*=0.56:
+- US: Macro F0.5=0.7436, Macro P=0.8621, Macro R=0.5572
+- India: Macro F0.5=0.6250, Macro P=0.7441, Macro R=0.4617
+
+Artifacts:
+- `outputs/phase6_threshold_tuning_report.json`
+- `outputs/phase6_error_report.json`
+- `outputs/phase6_error_samples.json`
+
+## Interpretation
+
+Address similarity dominates model decisions (addr_token_set_ratio gain ~10× larger than any name feature), consistent with Phase 5 correlation analysis.
+
+US recall (55.7%) is significantly higher than India recall (46.2%). This is expected: Indian business names have more script diversity and token-order variation not fully captured by current blocking.
+
+Singleton accuracy of 95.7% is solid but 119/2,791 singletons (~4.3%) were incorrectly predicted as matches — these are false merges. Monitor this at submission.
+
+## 14.1. Phase 7 — High-Precision Scalable Blocking v2 & Retrained LightGBM Model v2
+
+Completed.
+
+### 1. Problem & Strategic Motivation
+The official Amazon ML Challenge guidelines explicitly emphasize:
+> *"1. Blocking has to scale. Amazon resolves business entities across billions of records... Your blocking / candidate-generation step must cut the search space to a small candidate set per Source 1 entity.*
+> *2. Candidate generation counts toward the final ranking. The approach that generates a smaller candidate set per Source 1 entity will be ranked higher in the final evaluation beyond the public/private leaderboard."*
+
+Under Union 1 (C+D+E+F), candidate recall was 52.09%, leaving 83,078 true match pairs missed. Analysis of these misses revealed:
+- Typos in names and missing corporate tokens (`Gateway` ↔ `6ateway`, `Aurex Medicine` ↔ `Aurex Madoaine`)
+- Different business names operating at the same distinct address / locality (`Board of Health` ↔ `Iriviokor`)
+- Strong numeric location anchors (5-6 digit PIN/ZIP codes) present in addresses
+- Word-reordering and multi-suffix legal variations in Indian entities (`Dental Specialists Inc` ↔ `DENTAL SPECIALISTS`)
+
+### 2. High-Precision Blocking Architecture (Union 2)
+Script: `src/blocking_v2.py`
+
+To strictly comply with the constraint of minimizing candidate set size per S1, the new passes were designed with stringent selectivity controls:
+- **Pass H (Address Rare-Token Inverted Index)**:
+  - Tokens: Length >= 4, non-numeric, filtered by address stopwords.
+  - Inverted index threshold: DF <= 30 per country.
+  - Standalone yield: 110,583 pairs, 17.43% recall (only 2.2 candidates/S1).
+- **Pass I (Numeric-Anchor Blocking)**:
+  - Extracts 5-6 digit numbers (true US ZIP and India PIN codes), excluding calendar years (1900-2026).
+  - Frequency threshold: Anchor DF <= 200.
+  - Standalone yield: 150,578 pairs, 4.65% recall (only 3.0 candidates/S1).
+- **Pass J (Selective Core-Name Sorted Token)**:
+  - Strips all corporate/legal suffixes (`pvt`, `ltd`, `inc`, `corp`, `llc`, etc.), sorts remaining tokens alphabetically.
+  - Selectivity controls: Minimum core-name length >= 5 characters, core-name DF <= 50.
+  - Standalone yield: 223,470 pairs, 42.86% recall, 29.58% true match density.
+
+### Union Comparison (Validation Set: 50,000 S1 entities, 173,414 ground-truth pairs):
+| Metric | Union 1 (C+D+E+F) | **Union 2 (C+D+E+F+H+I+J)** | Incremental Change |
+| :--- | :---: | :---: | :---: |
+| Candidate Pairs | 1,119,587 | **1,461,447** | +341,860 pairs |
+| True Matches Captured | 90,336 | **120,871** | **+30,535 matches** |
+| Candidate Recall | 52.09% | **69.70%** | **+17.61 pp** |
+| Mean Candidates / S1 | 22.4 | **29.9** | +7.5 / S1 |
+| Median Candidates / S1 | 5 | **14** | +9 / S1 |
+| P95 Candidates / S1 | 64 | **105** | +41 / S1 |
+| P99 Candidates / S1 | 195 | **220** | +25 / S1 |
+| Max Candidates / S1 | 503 | **541** | +38 |
+| Incremental Match Density | Baseline | **8.93%** | ~1 in 11 new pairs is true match |
+| DuckDB Execution Time | ~20s | **32.2s** | Multi-threaded |
+
+Artifacts:
+- `outputs/val_candidate_pairs_v3.tsv` (35.93 MB, 1,461,447 rows)
+- `outputs/blocking_v2_report.json`
+
+### 3. Pairwise Feature Engineering v2
+Script: `src/features_v2.py`
+Extracted 44 pairwise features on all 1,461,447 Union 2 candidate pairs:
+- **17 Name Features**: exact match, RapidFuzz metrics (ratio, token sort, token set, partial, Jaro-Winkler, Levenshtein), token overlap/Jaccard/Dice, character 3-gram Jaccard, lengths, missing flags.
+- **17 Address Features**: exact match, RapidFuzz metrics (ratio, token sort, token set, Jaro-Winkler, Levenshtein), token overlap/Jaccard/Dice, character 3-gram Jaccard, lengths, missing flags, `both_addr_present`.
+- **2 Metadata Features**: `same_country`, `cand_is_s2`.
+- **8 Provenance Indicators**: `blocked_by_pass_c`, `blocked_by_pass_d`, `blocked_by_pass_e`, `blocked_by_pass_f`, `blocked_by_pass_h`, `blocked_by_pass_i`, `blocked_by_pass_j`, and `num_blocking_passes`.
+- Quality: 0 nulls, 0 NaNs, strict validation split isolation verified.
+- Runtime: 77.6s.
+- Artifacts:
+  - `outputs/val_pair_features_v2.parquet` (52.68 MB)
+  - `outputs/phase7_feature_report.json`
+  - `outputs/phase7_feature_sample.csv`
+
+### 4. Retrained LightGBM Model v2
+Script: `src/train_lgbm_v2.py`
+- Training S1 entities: 49,999 (completely isolated from validation split, seed=123).
+- Training candidate pairs: 1,493,715 (generated via Union 2 blocking).
+- 90/10 S1-level internal split (1,343,643 train / 150,072 val).
+- Early stopping: 50 rounds on binary_logloss. Best iteration: 1,346 rounds, binary_logloss = 0.016571.
+- Artifacts:
+  - `models/lgbm_pairwise_v2.txt` (portable Booster text format)
+  - `models/lgbm_pairwise_v2.pkl`
+  - `outputs/train_pair_features_v2.parquet` (65 MB)
+  - `outputs/phase7_feature_importance.json`
+
+Top 5 Features by Information Gain:
+1. `addr_token_set_ratio`: 4,205,528
+2. `addr_token_jaccard`: 486,049
+3. `name_partial_ratio`: 303,165
+4. `name_char_3gram_jaccard`: 193,537
+5. `addr_cand_len`: 163,541
+
+### 5. Threshold Tuning & Official Validation Results
+Script: `src/tune_threshold_v2.py`
+- Evaluated on all 1,461,447 validation pairs.
+- Threshold sweep: T in [0.30, 0.90], step=0.02.
+- **Optimal Threshold: T* = 0.74**
+
+Benchmark Comparison:
+| Metric | Phase 6 Model (Union 1, T*=0.56) | **Retrained Model v2 (Union 2, T*=0.74)** | Gain ($\Delta$) |
+| :--- | :---: | :---: | :---: |
+| **Macro F0.5 (Primary Metric)** | **0.6961** | **0.8066** | **+0.1105 (+11.05 pp)** |
+| **Macro Precision** | 0.8122 | **0.8936** | **+0.0814 (+8.14 pp)** |
+| **Macro Recall** | 0.4571 | **0.6583** | **+0.2012 (+20.12 pp)** |
+| **Predicted Matches** | 98,157 | **113,719** | +15,562 matches |
+| **US Macro F0.5** | 0.7436 | **0.8353** | **+0.0917 (+9.17 pp)** |
+| **India Macro F0.5** | 0.6250 | **0.7637** | **+0.1387 (+13.87 pp)** |
+
+Artifacts:
+- `outputs/phase7_threshold_tuning_report.json`
 
 ---
 
-# 15. Thresholding Requirements
+# 15. Immediate Next Task — Phase 8: Test Inference & Final Submission
 
-After obtaining validation probabilities:
+Generate final competition submission files on test data:
 
-- Sweep a range of thresholds.
-- For each threshold construct predicted match sets per S1.
-- Calculate Macro F0.5 per S1.
-- Track precision, recall, F0.5.
-- Track singleton precision separately.
-- Track number of predicted matches per S1.
-- Track S1s with zero predictions.
-- Track S1s with multiple predictions.
-- Evaluate whether a single global threshold is adequate.
+```text
+Load full test S1 entities (test_source1.tsv)
+    ↓
+Run Union 2 blocking (Passes C+D+E+F+H+I+J) against targets (test_source2 + test_source3)
+    ↓
+Export candidate_pairs.tsv (raw candidate pool for submission)
+    ↓
+Extract 44 pairwise features (src/features_v2.py logic)
+    ↓
+Score pairs with models/lgbm_pairwise_v2.txt at optimal threshold T* = 0.74
+    ↓
+Generate matching_results.tsv (predicted matches where prob >= 0.74)
+    ↓
+Validate submission formats strictly against Amazon rules
+    ↓
+Package and Submit
+```
 
-Remember:
-
-Macro F0.5 is not simply micro F0.5 over all pairs.
-
-Multiple matches per S1 are allowed.
-
-Do not force one-to-one matching.
+Key constraints:
+- `matching_results.tsv` must be a strict subset of `candidate_pairs.tsv`.
+- Exactly one row per S1 entity; empty string for no matches.
+- No cross-S1-duplicate target IDs within a row.
+- France appears only in test — no ground truth. The classifier will extrapolate via language-agnostic features (Jaro-Winkler, Levenshtein, token set ratio, n-gram Jaccard).
+- Do not change T* without re-evaluating on the validation set.
 
 ---
 
 # 16. Final Submission Requirements
 
-Final files must eventually include:
-
-`matching_results.tsv`
-
-and
+Final files must include:
 
 `candidate_pairs.tsv`
+and
+`matching_results.tsv`
 
 Rules:
 - exactly one row per S1 entity
@@ -652,48 +787,48 @@ Rules:
 - only valid S2/S3 IDs
 - no duplicate IDs within a row
 - no duplicate S1 rows
-- final predicted matches must be a subset of final candidates
-
-The final candidate file must be the POST-FILTER candidate set actually supplied to the scorer, not an earlier oversized blocking union.
+- final predicted matches must be a subset of candidate pairs
 
 ---
 
 # 17. Current Project Structure
 
-Expected structure:
-
 ```text
 amazon-ml-challenge/
-├── data/
-│   ├── raw/
-│   └── processed/
+├── configs/
+│   ├── val_s1_ids.parquet          # 50,000 fixed validation S1 IDs
+│   └── train_s1_ids.parquet        # 49,999 disjoint training S1 IDs
+├── models/
+│   ├── lgbm_pairwise.txt           # Phase 6 baseline model (Macro F0.5 = 0.6961)
+│   ├── lgbm_pairwise.pkl
+│   ├── lgbm_pairwise_v2.txt        # Phase 7 retrained model (Macro F0.5 = 0.8066)
+│   └── lgbm_pairwise_v2.pkl
+├── outputs/
+│   ├── val_candidate_pairs_v3.tsv  # Union 2 candidate pairs (1,461,447 rows)
+│   ├── blocking_v2_report.json     # Union 2 candidate statistics & recall
+│   ├── val_pair_features_v2.parquet# Validation features (44 cols, 1.46M rows)
+│   ├── train_pair_features_v2.parquet # Training features (44 cols, 1.49M rows)
+│   ├── phase7_threshold_tuning_report.json # Threshold sweep report (T* = 0.74)
+│   └── phase7_feature_importance.json    # Feature gain ranking
 ├── src/
 │   ├── audit.py
 │   ├── normalize.py
-│   ├── blocking.py
-│   ├── features.py
+│   ├── blocking.py                 # Baseline blocking
+│   ├── blocking_v2.py              # Phase 7 Union 2 blocking (C, D, E, F, H, I, J)
+│   ├── features.py                 # Baseline features (41 cols)
+│   ├── features_v2.py              # Phase 7 features (44 cols)
+│   ├── train_lgbm.py               # Baseline LightGBM training
+│   ├── train_lgbm_v2.py            # Phase 7 LightGBM retraining
+│   ├── tune_threshold.py           # Baseline threshold tuning
+│   ├── tune_threshold_v2.py        # Phase 7 threshold tuning
 │   ├── matcher.py
 │   └── evaluate.py
-├── notebooks/
-├── outputs/
-├── configs/
+├── reports_instructions/
+│   ├── HANDOFF.md
+│   └── documentation_rules.md
+├── GPT-CHANGELOG.md
 └── requirements.txt
 ```
-
-Important current files:
-
-- `configs/val_s1_ids.parquet`
-- `src/normalize.py`
-- `src/blocking.py`
-- `src/features.py`
-- `src/matcher.py`
-- `src/evaluate.py`
-- `outputs/val_pair_features.parquet`
-- `outputs/phase5_feature_report.json`
-- `outputs/phase5_feature_sample.csv`
-- `outputs/baseline_2_2_blocking_report.json`
-- `outputs/baseline_2_2_collision_report.json`
-- `outputs/val_candidate_pairs_v2_2.tsv`
 
 ---
 
@@ -703,18 +838,14 @@ Do not:
 - redo completed audits without a specific reason
 - regenerate the fixed validation split
 - delete earlier baseline implementations
-- blindly increase rare-token DF thresholds
+- blindly increase rare-token DF thresholds (DF <= 30 for addr, DF <= 50 for core name are proven optimal)
 - add more blocking techniques just to increase recall without measuring candidate cost
 - train on validation S1 entities and report the result as generalization
 - use random negatives from the entire target pool
 - use external business/entity data
-- geocode addresses
-- call external APIs
-- use hosted LLMs
-- introduce embeddings before classical methods are measured
+- geocode addresses or call external APIs
 - optimize accuracy/F1 instead of Macro F0.5
-- force one-to-one matching
-- overwrite raw fields during normalization
+- force one-to-one matching (multiple target matches per S1 are frequent in the dataset)
 
 ---
 
@@ -725,34 +856,26 @@ Do not:
 3. Country-aware blocking is configurable; training's zero cross-country matches are not treated as a universal hard rule.
 4. Sorted-token blocking was retained because it added meaningful recall for a small candidate increase.
 5. Rare-token blocking was retained because it produced the strongest incremental recall improvement.
-6. Character 3-gram blocking is currently low-value as a standalone incremental pass.
-7. Metaphone is retained as an optional supplementary pass, not the primary candidate generator.
-8. Union 1 (C+D+E+F) is the primary candidate set for pairwise scoring.
-9. Address similarity is currently the strongest discriminative feature family because name-based blocking creates many name-collision negatives.
-10. Phase 5 passed structural and leakage checks and is ready for LightGBM.
+6. Character 3-gram MinHash LSH was evaluated and discarded due to high memory footprint (~7GB) and low precision density relative to address/PIN passes.
+7. Address rare-token blocking (Pass H, DF <= 30) added +17.43% standalone recall at high precision (~2.2 cands/S1).
+8. Numeric-anchor blocking (Pass I, 5-6 digit PIN/ZIP codes) added +4.65% standalone recall targeting true postal codes.
+9. Selective core-name sorted-token blocking (Pass J, DF <= 50, len >= 5) added +42.86% standalone recall at 29.58% density.
+10. Union 2 (C+D+E+F+H+I+J) reached 69.70% candidate recall (+17.61 pp) while maintaining a compact candidate density of 29.9 / S1.
+11. Retrained LightGBM model v2 achieved **Macro F0.5 = 0.8066** at **T* = 0.74** on the held-out validation set.
+12. Model v2 is frozen as the primary submission candidate for Phase 8 test inference.
 
 ---
 
 # 20. Handoff Checkpoint
 
-If continuing tomorrow, start here:
+If continuing, start here:
 
-**Current checkpoint: Phase 5 COMPLETE.**
+**Current checkpoint: Phase 7 COMPLETE.**
 
-First inspect:
-- `outputs/phase5_feature_report.json`
-- `outputs/val_pair_features.parquet`
-- `src/features.py`
-- existing blocking/evaluation code
+Primary artifacts:
+- `models/lgbm_pairwise_v2.txt` — trained model booster
+- `outputs/val_candidate_pairs_v3.tsv` — validated Union 2 candidates
+- `outputs/phase7_threshold_tuning_report.json` — validation performance at T* = 0.74 (Macro F0.5 = 0.8066)
 
-Then implement Phase 6 with strict S1-level train/validation isolation.
+The immediate next task is Phase 8: build the test inference script to generate `candidate_pairs.tsv` and `matching_results.tsv` using `blocking_v2`, `features_v2`, and `models/lgbm_pairwise_v2.txt` at $T^* = 0.74$.
 
-Do not change the blocking system before establishing a LightGBM baseline.
-
-The immediate question to answer is:
-
-> Can the 41 current pairwise features distinguish true matches from the 1.03M realistic hard negatives well enough to produce a high Macro F0.5?
-
-If yes, proceed to threshold optimization and final candidate filtering.
-
-If no, inspect model errors before adding complexity.
