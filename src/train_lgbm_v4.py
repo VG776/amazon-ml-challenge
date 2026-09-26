@@ -335,6 +335,9 @@ def train_lgbm_model(
     X_train = train_df.select(FEATURE_COLS).to_numpy()
     y_train = train_df["label"].to_numpy()
     print(f"  Loaded {len(train_df):,} training rows in {time.time()-t0:.1f}s.")
+    del train_df
+    import gc
+    gc.collect()
 
     # Load Val Data
     print(f"Loading validation dataset from {val_parquet}...")
@@ -343,6 +346,8 @@ def train_lgbm_model(
     X_val = val_df.select(FEATURE_COLS).to_numpy()
     y_val = val_df["label"].to_numpy()
     print(f"  Loaded {len(val_df):,} validation rows in {time.time()-t0:.1f}s.")
+    del val_df
+    gc.collect()
 
     # Datasets
     trn_data = lgb.Dataset(X_train, label=y_train, feature_name=FEATURE_COLS)
@@ -402,18 +407,38 @@ def main():
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="Training hardware device")
     parser.add_argument("--rounds", type=int, default=2500, help="Maximum boosting iterations")
     parser.add_argument("--dry-run", action="store_true", help="Prepare split and verify configuration without executing full training")
+    parser.add_argument("--force", action="store_true", help="Bypass low-RAM preflight abort check")
     args = parser.parse_args()
+
+    # Preflight System RAM check
+    import psutil
+    vm = psutil.virtual_memory()
+    total_ram_gb = vm.total / (1024 ** 3)
+    avail_ram_gb = vm.available / (1024 ** 3)
 
     print("=" * 90)
     print("V4 LIGHTGBM TRAINING PIPELINE (HPC 500K SCALING)")
     print(f"Sample Size : {args.sample_size:,} S1 entities")
     print(f"Threads     : {args.threads}")
     print(f"Device      : {args.device}")
+    print(f"System RAM  : {total_ram_gb:.1f} GB total ({avail_ram_gb:.1f} GB available)")
     print(f"Dry Run     : {args.dry_run}")
     print("=" * 90)
 
+    # Active Laptop Crash Protection
+    if total_ram_gb < 32.0 and args.sample_size > 60_000 and not args.force and not args.dry_run:
+        print(f"\n[RAM SAFETY ABORT] Detected only {total_ram_gb:.1f} GB total system RAM.")
+        print(f"Training on {args.sample_size:,} S1 entities produces ~19.5M candidate pairs,")
+        print("which requires at least 48 GB RAM during model training to avoid OS freezing / OOM crashes.")
+        print("\n=> If running on this local laptop, use: --sample-size 50000.")
+        print("=> If running on your 128 GB HPC cluster, this check passes automatically.")
+        print("=> To override and force run anyway, add: --force.")
+        sys.exit(1)
+
     con = duckdb.connect()
     con.execute(f"PRAGMA threads={args.threads};")
+    duckdb_ram_limit = min(int(total_ram_gb * 0.75), 90)
+    con.execute(f"PRAGMA max_memory='{duckdb_ram_limit}GB';")
     register_duckdb_unidecode(con)
 
     # 1. Prepare 500k training split
