@@ -207,21 +207,20 @@ def run_error_analysis(
     print(f"  India Macro F0.5={india_metrics['macro_f05']:.4f}  P={india_metrics['macro_precision']:.4f}  R={india_metrics['macro_recall']:.4f}")
 
     # --- Sub-segment: S2 vs S3 targets ---
-    # Build per-S1 sets, separated by cand_is_s2
-    s2_cands = df[df["cand_is_s2"] == 1]
-    s3_cands = df[df["cand_is_s2"] == 0]
+    # Build per-S1 sets using target prefix (S2- / S3-) on FULL ground truth
+    # to avoid omitting S1s with zero candidates or blocked-out true matches.
 
-    def _segment_gt_pred(cand_df, preds_dict, truth_dict):
+    def _segment_gt_pred(truth_dict, preds_dict, target_prefix: str):
+        """Evaluate ALL validation S1s for a target source (S2- or S3-)."""
         seg_gt: Dict[str, Set[str]] = {}
         seg_pred: Dict[str, Set[str]] = {}
-        cand_ids_by_s1 = cand_df.groupby("source1_entity_id")["target_entity_id"].apply(set).to_dict()
-        for s1_id, cids in cand_ids_by_s1.items():
-            seg_gt[s1_id] = truth_dict.get(s1_id, set()) & cids
-            seg_pred[s1_id] = preds_dict.get(s1_id, set()) & cids
+        for s1_id, truth in truth_dict.items():
+            seg_gt[s1_id] = {tid for tid in truth if tid.startswith(target_prefix)}
+            seg_pred[s1_id] = {tid for tid in preds_dict.get(s1_id, set()) if tid.startswith(target_prefix)}
         return seg_gt, seg_pred
 
-    s2_gt, s2_pred = _segment_gt_pred(s2_cands, preds_best, ground_truth)
-    s3_gt, s3_pred = _segment_gt_pred(s3_cands, preds_best, ground_truth)
+    s2_gt, s2_pred = _segment_gt_pred(ground_truth, preds_best, "S2-")
+    s3_gt, s3_pred = _segment_gt_pred(ground_truth, preds_best, "S3-")
     s2_metrics = evaluate_macro_f05(s2_gt, s2_pred) if s2_gt else {}
     s3_metrics = evaluate_macro_f05(s3_gt, s3_pred) if s3_gt else {}
 

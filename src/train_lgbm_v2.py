@@ -335,7 +335,7 @@ def generate_training_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
                    UNNEST(regexp_extract_all(COALESCE(norm_addr, ''), '\\b(\\d{5,6})\\b', 1)) AS anchor
             FROM train_targets WHERE norm_addr != ''
         )
-        WHERE CAST(anchor AS INTEGER) < 1900 OR CAST(anchor AS INTEGER) > 2026;
+        WHERE NOT (LENGTH(anchor) = 4 AND CAST(anchor AS INTEGER) BETWEEN 1900 AND 2026);
 
         CREATE OR REPLACE TABLE tr_s1_numeric_anchors AS
         SELECT entity_id AS s1_id, country, anchor
@@ -344,7 +344,7 @@ def generate_training_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
                    UNNEST(regexp_extract_all(COALESCE(norm_addr, ''), '\\b(\\d{5,6})\\b', 1)) AS anchor
             FROM train_s1 WHERE norm_addr != ''
         )
-        WHERE CAST(anchor AS INTEGER) < 1900 OR CAST(anchor AS INTEGER) > 2026;
+        WHERE NOT (LENGTH(anchor) = 4 AND CAST(anchor AS INTEGER) BETWEEN 1900 AND 2026);
 
         CREATE OR REPLACE TABLE tr_anchor_df AS
         SELECT country, anchor, COUNT(DISTINCT entity_id) AS df

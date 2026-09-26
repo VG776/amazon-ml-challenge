@@ -1,5 +1,5 @@
 """
-Phase 7 / v2: Macro F0.5 Threshold Tuning and Comprehensive Validation Audit.
+Phase 7 / v2: Macro F0.5 Threshold Tuning and Validation Audit.
 
 Evaluates the retrained LightGBM model on the Union 2 validation candidate set (1,461,447 pairs).
 Sweeps thresholds T in [0.30, 0.90] to find T* maximizing Macro F0.5.
@@ -164,6 +164,29 @@ def main():
     us_metrics = evaluate_macro_f05(us_gt, us_preds)
     india_metrics = evaluate_macro_f05(india_gt, india_preds)
 
+    # Sub-segment: Target Source (S2 vs S3)
+    def _segment_gt_pred(truth_dict, preds_dict, target_prefix: str):
+        seg_gt: Dict[str, Set[str]] = {}
+        seg_pred: Dict[str, Set[str]] = {}
+        for s1_id, truth in truth_dict.items():
+            seg_gt[s1_id] = {tid for tid in truth if tid.startswith(target_prefix)}
+            seg_pred[s1_id] = {tid for tid in preds_dict.get(s1_id, set()) if tid.startswith(target_prefix)}
+        return seg_gt, seg_pred
+
+    s2_gt, s2_pred = _segment_gt_pred(ground_truth, preds_best, "S2-")
+    s3_gt, s3_pred = _segment_gt_pred(ground_truth, preds_best, "S3-")
+    s2_metrics = evaluate_macro_f05(s2_gt, s2_pred) if s2_gt else {}
+    s3_metrics = evaluate_macro_f05(s3_gt, s3_pred) if s3_gt else {}
+
+    # Sub-segment: Singletons vs Non-singletons
+    singleton_gt = {sid: set() for sid, truth in ground_truth.items() if len(truth) == 0}
+    singleton_preds = {sid: preds_best.get(sid, set()) for sid in singleton_gt}
+    singleton_metrics = evaluate_macro_f05(singleton_gt, singleton_preds)
+
+    nonsingleton_gt = {sid: truth for sid, truth in ground_truth.items() if len(truth) > 0}
+    nonsingleton_preds = {sid: preds_best.get(sid, set()) for sid in nonsingleton_gt}
+    nonsingleton_metrics = evaluate_macro_f05(nonsingleton_gt, nonsingleton_preds)
+
     print("\n" + "=" * 90)
     print(f"OPTIMAL THRESHOLD FOUND: T* = {best_T:.2f}")
     print(f"  Overall Validation Macro F0.5 : {best_f05:.4f}")
@@ -173,20 +196,64 @@ def main():
     print("-" * 90)
     print(f"  US    (30,000 S1): Macro F0.5 = {us_metrics['macro_f05']:.4f}  (P = {us_metrics['macro_precision']:.4f}, R = {us_metrics['macro_recall']:.4f})")
     print(f"  India (20,000 S1): Macro F0.5 = {india_metrics['macro_f05']:.4f}  (P = {india_metrics['macro_precision']:.4f}, R = {india_metrics['macro_recall']:.4f})")
+    print(f"  S2 Targets:        Macro F0.5 = {s2_metrics.get('macro_f05', 0.0):.4f}")
+    print(f"  S3 Targets:        Macro F0.5 = {s3_metrics.get('macro_f05', 0.0):.4f}")
+    print(f"  Singletons:        Accuracy   = {singleton_metrics.get('singleton_accuracy', 0.0):.4f}")
+    print(f"  Non-Singletons:    Macro F0.5 = {nonsingleton_metrics.get('macro_f05', 0.0):.4f}")
     print("=" * 90)
 
-    # Save report
+    # Save tuning report
     tuning_report = {
         "best_threshold": best_T,
         "best_macro_f05": best_f05,
         "best_metrics": best_metrics,
         "us_metrics": us_metrics,
         "india_metrics": india_metrics,
+        "s2_metrics": s2_metrics,
+        "s3_metrics": s3_metrics,
+        "singleton_metrics": singleton_metrics,
+        "nonsingleton_metrics": nonsingleton_metrics,
         "sweep_results": sweep_results,
     }
     with open(TUNING_REPORT_FILE, "w", encoding="utf-8") as f:
         json.dump(tuning_report, f, indent=2)
     print(f"\nSaved tuning report to {TUNING_REPORT_FILE}")
+
+    # Save error report
+    error_report = {
+        "threshold": best_T,
+        "overall": best_metrics,
+        "by_country": {"US": us_metrics, "India": india_metrics},
+        "by_target_source": {"S2": s2_metrics, "S3": s3_metrics},
+        "by_cardinality": {"singletons": singleton_metrics, "non_singletons": nonsingleton_metrics},
+    }
+    with open(ERROR_REPORT_FILE, "w", encoding="utf-8") as f:
+        json.dump(error_report, f, indent=2)
+    print(f"Saved error report to {ERROR_REPORT_FILE}")
+
+    # Save qualitative error samples
+    prob_thresh = val_df["prob"] >= best_T
+    predicted_match = val_df[prob_thresh].copy()
+    true_match = val_df[val_df["label"] == 1].copy()
+
+    fp_df = predicted_match[predicted_match["label"] == 0].copy()
+    fn_df = true_match[~(true_match["source1_entity_id"].isin(preds_best) &
+                          true_match.apply(
+                              lambda r: r["target_entity_id"] in preds_best.get(r["source1_entity_id"], set()),
+                              axis=1
+                          ))].copy()
+
+    fp_df = fp_df.sort_values("prob", ascending=False).head(10)
+    fn_df = fn_df.sort_values("prob", ascending=False).head(10)
+
+    error_samples = {
+        "threshold": best_T,
+        "top10_false_positives": fp_df[["source1_entity_id", "target_entity_id", "prob"]].to_dict(orient="records"),
+        "top10_false_negatives": fn_df[["source1_entity_id", "target_entity_id", "prob"]].to_dict(orient="records"),
+    }
+    with open(ERROR_SAMPLES_FILE, "w", encoding="utf-8") as f:
+        json.dump(error_samples, f, indent=2)
+    print(f"Saved error samples to {ERROR_SAMPLES_FILE}")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 """
 Phase 7 / v2: Pairwise Feature Engineering for Union 2 Candidate Pairs (Amazon ML Challenge 2026).
 
-Extracts 45 features (34 text/string similarity + 2 metadata + 8 provenance flags + num_passes)
-for all candidate pairs produced by blocking_v2 (Passes C, D, E, F, G, H, I, J).
+Extracts 44 features (34 text/string similarity + 2 metadata + 8 provenance features)
+for all candidate pairs produced by blocking_v2 (Passes C, D, E, F, H, I, J).
 """
 
 import os
@@ -68,7 +68,7 @@ def generate_candidate_features_v2(candidate_file: Optional[Path] = None):
 
     total_start_time = time.time()
     print("=" * 90)
-    print("PHASE 7 / FEATURES V2: PAIRWISE FEATURE ENGINEERING (Union 2: C+D+E+F+G+H+I+J)")
+    print("PHASE 7 / FEATURES V2: PAIRWISE FEATURE ENGINEERING (Union 2: C+D+E+F+H+I+J)")
     print(f"Reading candidate pairs from: {cand_path}")
     print("=" * 90)
 
@@ -168,32 +168,40 @@ def generate_candidate_features_v2(candidate_file: Optional[Path] = None):
     print(f"Loaded {cand_pairs_count:,} candidate pairs in {time.time() - t0:.2f}s")
 
     # Compute provenance flags directly and efficiently via DuckDB expressions
-    print("\nComputing blocking provenance flags for Passes C, D, E, F, G, H, I, J...")
+    print("\nComputing blocking provenance flags for Passes C, D, E, F, H, I, J...")
     t0 = time.time()
 
     # Step J core names:
     con.execute("""
         CREATE OR REPLACE TABLE s1_core AS
-        SELECT entity_id, country,
-            array_to_string(list_sort(string_split(
+        WITH stripped AS (
+            SELECT entity_id, country,
                 TRIM(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(
                     norm_name,
                     '\\bpvt\\b|\\bprivate\\b|\\bpub\\b|\\bpublic\\b', '', 'g'),
                     '\\bltd\\b|\\blimited\\b|\\bcorp\\b|\\bcorporation\\b|\\binc\\b|\\bincorporated\\b', '', 'g'),
                     '\\bllc\\b|\\bpllc\\b|\\bllp\\b|\\blp\\b|\\bpc\\b|\\bco\\b|\\bcompany\\b', '', 'g'),
-                    '\\s+', ' ', 'g')), ' ')), ' ') AS core_sorted_name
-        FROM val_s1;
+                    '\\s+', ' ', 'g')) AS stripped_name
+            FROM val_s1 WHERE LENGTH(norm_name) >= 4
+        )
+        SELECT entity_id, country,
+            array_to_string(list_sort(string_split(stripped_name, ' ')), ' ') AS core_sorted_name
+        FROM stripped WHERE LENGTH(stripped_name) >= 5;
 
         CREATE OR REPLACE TABLE targets_core AS
-        SELECT entity_id, country,
-            array_to_string(list_sort(string_split(
+        WITH stripped AS (
+            SELECT entity_id, country,
                 TRIM(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(
                     norm_name,
                     '\\bpvt\\b|\\bprivate\\b|\\bpub\\b|\\bpublic\\b', '', 'g'),
                     '\\bltd\\b|\\blimited\\b|\\bcorp\\b|\\bcorporation\\b|\\binc\\b|\\bincorporated\\b', '', 'g'),
                     '\\bllc\\b|\\bpllc\\b|\\bllp\\b|\\blp\\b|\\bpc\\b|\\bco\\b|\\bcompany\\b', '', 'g'),
-                    '\\s+', ' ', 'g')), ' ')), ' ') AS core_sorted_name
-        FROM targets;
+                    '\\s+', ' ', 'g')) AS stripped_name
+            FROM targets WHERE LENGTH(norm_name) >= 4
+        )
+        SELECT entity_id, country,
+            array_to_string(list_sort(string_split(stripped_name, ' ')), ' ') AS core_sorted_name
+        FROM stripped WHERE LENGTH(stripped_name) >= 5;
     """)
 
     # Pass F: Rare name tokens
@@ -263,7 +271,7 @@ def generate_candidate_features_v2(candidate_file: Optional[Path] = None):
                    UNNEST(regexp_extract_all(COALESCE(norm_addr, ''), '\\b(\\d{5,6})\\b', 1)) AS anchor
             FROM targets WHERE norm_addr != ''
         )
-        WHERE CAST(anchor AS INTEGER) < 1900 OR CAST(anchor AS INTEGER) > 2026;
+        WHERE NOT (LENGTH(anchor) = 4 AND CAST(anchor AS INTEGER) BETWEEN 1900 AND 2026);
 
         CREATE OR REPLACE TABLE s1_anchors AS
         SELECT entity_id AS s1_id, country, anchor
@@ -272,7 +280,7 @@ def generate_candidate_features_v2(candidate_file: Optional[Path] = None):
                    UNNEST(regexp_extract_all(COALESCE(norm_addr, ''), '\\b(\\d{5,6})\\b', 1)) AS anchor
             FROM val_s1 WHERE norm_addr != ''
         )
-        WHERE CAST(anchor AS INTEGER) < 1900 OR CAST(anchor AS INTEGER) > 2026;
+        WHERE NOT (LENGTH(anchor) = 4 AND CAST(anchor AS INTEGER) BETWEEN 1900 AND 2026);
 
         CREATE OR REPLACE TABLE anchor_df AS
         SELECT country, anchor, COUNT(DISTINCT entity_id) AS df
@@ -520,16 +528,20 @@ def generate_candidate_features_v2(candidate_file: Optional[Path] = None):
     if pos_count > 0:
         print(f"  * Positive/Negative Ratio: 1 : {neg_count / pos_count:.2f}")
 
-    # Check for NaNs or Infinite values
+    # Check for nulls, NaNs, or Infinite values in all float feature columns
     feature_cols = [c for c in df.columns if c not in ("source1_entity_id", "target_entity_id", "label")]
-    nan_counts = {}
+    bad_counts = {}
     for col in feature_cols:
         null_cnt = int(df[col].is_null().sum())
-        nan_cnt = int(df[col].is_nan().sum()) if df[col].dtype == pl.Float32 else 0
-        if null_cnt > 0 or nan_cnt > 0:
-            nan_counts[col] = null_cnt + nan_cnt
+        if df[col].dtype in (pl.Float32, pl.Float64):
+            nan_cnt = int(df[col].is_nan().sum())
+            inf_cnt = int(df[col].is_infinite().sum())
+            if null_cnt > 0 or nan_cnt > 0 or inf_cnt > 0:
+                bad_counts[col] = {"nulls": null_cnt, "nans": nan_cnt, "infs": inf_cnt}
+        elif null_cnt > 0:
+            bad_counts[col] = {"nulls": null_cnt}
 
-    assert len(nan_counts) == 0, f"Found null/nan values in features: {nan_counts}"
+    assert len(bad_counts) == 0, f"Found null/nan/inf values in features: {bad_counts}"
     print(f"  * Cleanliness: 0 nulls, 0 NaNs, 0 Infs across all {len(feature_cols)} feature columns.")
 
     # ------------------ SAVE OUTPUTS ------------------

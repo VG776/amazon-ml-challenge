@@ -82,6 +82,18 @@ NAME_REPLACEMENTS = [
     (re.compile(r'\bcorporation\b', re.IGNORECASE), 'corp'),
     (re.compile(r'\bincorporated\b', re.IGNORECASE), 'inc'),
     (re.compile(r'\bcompany\b', re.IGNORECASE), 'co'),
+    # French corporate suffixes (open-set country support)
+    (re.compile(r'\bsociete a responsabilite limitee\b', re.IGNORECASE), 'sarl'),
+    (re.compile(r'\bsociete par actions simplifiee\b', re.IGNORECASE), 'sas'),
+    (re.compile(r'\bsociete civile immobiliere\b', re.IGNORECASE), 'sci'),
+    (re.compile(r'\bsociete anonyme\b', re.IGNORECASE), 'sa'),
+    (re.compile(r'\bentreprise unipersonnelle a responsabilite limitee\b', re.IGNORECASE), 'eurl'),
+    (re.compile(r'\bselarl\b', re.IGNORECASE), 'selarl'),
+    (re.compile(r'\bsarl\b', re.IGNORECASE), 'sarl'),
+    (re.compile(r'\bsas\b', re.IGNORECASE), 'sas'),
+    (re.compile(r'\bsci\b', re.IGNORECASE), 'sci'),
+    (re.compile(r'\beurl\b', re.IGNORECASE), 'eurl'),
+    (re.compile(r'\bgie\b', re.IGNORECASE), 'gie'),
 ]
 
 ADDR_REPLACEMENTS = [
@@ -127,6 +139,7 @@ def normalize_addr_v1(text: Optional[str]) -> str:
 def duckdb_clean_name_v1(col: str) -> str:
     """
     In-engine DuckDB SQL expression for Baseline 1 business name normalization.
+    Includes French corporate suffixes for open-set country generalization.
     """
     base = f"TRIM(REGEXP_REPLACE(REGEXP_REPLACE(STRIP_ACCENTS(LOWER(COALESCE({col}, ''))), '[[:punct:]]', ' ', 'g'), '\\s+', ' ', 'g'))"
     s1 = f"REGEXP_REPLACE({base}, '\\bprivate limited\\b', 'pvt ltd', 'g')"
@@ -141,7 +154,13 @@ def duckdb_clean_name_v1(col: str) -> str:
     s10 = f"REGEXP_REPLACE({s9}, '\\bcorporation\\b', 'corp', 'g')"
     s11 = f"REGEXP_REPLACE({s10}, '\\bincorporated\\b', 'inc', 'g')"
     s12 = f"REGEXP_REPLACE({s11}, '\\bcompany\\b', 'co', 'g')"
-    return f"TRIM(REGEXP_REPLACE({s12}, '\\s+', ' ', 'g'))"
+    # French corporate suffixes
+    s13 = f"REGEXP_REPLACE({s12}, '\\bsociete a responsabilite limitee\\b', 'sarl', 'g')"
+    s14 = f"REGEXP_REPLACE({s13}, '\\bsociete par actions simplifiee\\b', 'sas', 'g')"
+    s15 = f"REGEXP_REPLACE({s14}, '\\bsociete civile immobiliere\\b', 'sci', 'g')"
+    s16 = f"REGEXP_REPLACE({s15}, '\\bsociete anonyme\\b', 'sa', 'g')"
+    s17 = f"REGEXP_REPLACE({s16}, '\\bentreprise unipersonnelle a responsabilite limitee\\b', 'eurl', 'g')"
+    return f"TRIM(REGEXP_REPLACE({s17}, '\\s+', ' ', 'g'))"
 
 
 def duckdb_clean_addr_v1(col: str) -> str:
@@ -196,7 +215,8 @@ _LEGAL_SUFFIX_PATTERN = re.compile(
     r'co|company|llc|pllc|llp|lp|pc|plc|lpa|pa|na|nv|bv|gmbh|ag|sa|sl|srl|'
     r'pty|ent|enterprises|enterprise|holdings|holding|group|grp|solutions|services|'
     r'associates|partners|international|intl|industries|industry|consulting|'
-    r'consultants|technologies|technology|tech|management|mgmt|ventures|venture)\b',
+    r'consultants|technologies|technology|tech|management|mgmt|ventures|venture|'
+    r'sarl|sas|sci|eurl|selarl|gie)\b',
     re.IGNORECASE
 )
 
@@ -252,8 +272,9 @@ def extract_numeric_anchors(text: Optional[str]) -> list:
         return []
     # Extract all 4-6 digit sequences
     nums = re.findall(r'\b(\d{4,6})\b', text)
-    # Filter out years (1900-2026) which are noise
-    return [n for n in nums if not (1900 <= int(n) <= 2026)]
+    # Filter out only 4-digit years (1900-2026). Keep 5-6 digit sequences
+    # (ZIPs, PINs, street numbers) including leading-zero ZIPs like "02138".
+    return [n for n in nums if not (len(n) == 4 and 1900 <= int(n) <= 2026)]
 
 
 def duckdb_core_name_expr(col: str) -> str:
@@ -290,15 +311,16 @@ def duckdb_numeric_anchor_expr(col: str) -> str:
     filtered to exclude years (1900-2026), joined as a single string key.
     Returns empty string if no such anchor exists.
     """
-    # Extract first 4-6 digit sequence that is not a year
-    # Strategy: unnest all matches, filter years, take first one
+    # Extract 4-6 digit sequences, filtering out only 4-digit years (1900-2026).
+    # 5-6 digit sequences are always kept (ZIPs, PINs, street numbers), including
+    # leading-zero ZIPs like "01234" whose INTEGER cast (1234) is not a year.
     return (
         f"COALESCE(("
         f"  SELECT STRING_AGG(m, '-') "
         f"  FROM ("
         f"    SELECT UNNEST(regexp_extract_all(COALESCE({col}, ''), '\\\\b(\\\\d{{4,6}})\\\\b', 1)) AS m"
         f"  ) sub "
-        f"  WHERE CAST(m AS INTEGER) < 1900 OR CAST(m AS INTEGER) > 2026"
+        f"  WHERE NOT (LENGTH(m) = 4 AND CAST(m AS INTEGER) BETWEEN 1900 AND 2026)"
         f"  LIMIT 3"
         f"), '')"
     )

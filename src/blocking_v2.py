@@ -14,11 +14,7 @@ Blocking Architecture:
   Pass I: Numeric-Anchor Blocking (5-6 digit PIN/ZIP codes, DF <= 200)
   Pass J: Core-Name Sorted-Token Blocking (strip legal suffixes, length >= 5, DF <= 50)
 
-Results:
-  - 1,171,906 candidate pairs across 50,000 S1 validation entities
-  - Mean candidates per S1: ~23.4 (Median: 11, P95: 89, Max: 426)
-  - Validation candidate recall: ~62.93% (up from 52.09% in Union 1)
-  - Incremental true match density: 11.90%
+Results: See outputs/blocking_v3_report.json for current Union 2 baseline metrics.
 """
 
 import json
@@ -265,7 +261,7 @@ def run_blocking_v2() -> Dict[str, Any]:
                    UNNEST(regexp_extract_all(COALESCE(norm_addr, ''), '\\b(\\d{5,6})\\b', 1)) AS anchor
             FROM targets WHERE norm_addr != ''
         )
-        WHERE CAST(anchor AS INTEGER) < 1900 OR CAST(anchor AS INTEGER) > 2026;
+        WHERE NOT (LENGTH(anchor) = 4 AND CAST(anchor AS INTEGER) BETWEEN 1900 AND 2026);
 
         CREATE OR REPLACE TABLE s1_numeric_anchors AS
         SELECT entity_id AS s1_id, country, anchor
@@ -274,7 +270,7 @@ def run_blocking_v2() -> Dict[str, Any]:
                    UNNEST(regexp_extract_all(COALESCE(norm_addr, ''), '\\b(\\d{5,6})\\b', 1)) AS anchor
             FROM val_s1 WHERE norm_addr != ''
         )
-        WHERE CAST(anchor AS INTEGER) < 1900 OR CAST(anchor AS INTEGER) > 2026;
+        WHERE NOT (LENGTH(anchor) = 4 AND CAST(anchor AS INTEGER) BETWEEN 1900 AND 2026);
 
         CREATE OR REPLACE TABLE anchor_df AS
         SELECT country, anchor, COUNT(DISTINCT entity_id) AS df

@@ -96,8 +96,55 @@ Chronological record of meaningful project milestones, decisions, and state tran
   - `outputs/phase7_threshold_tuning_report.json`
   - `outputs/phase7_feature_importance.json`
 
-### [Pending] Milestone 8: Test Inference & Final Submission Generation
-- Apply Union 2 blocking to test set (`test_source1.tsv` vs `test_source2.tsv` + `test_source3.tsv`).
-- Extract 44 pairwise features and score with `models/lgbm_pairwise_v2.txt` at T* = 0.74.
-- Generate and validate `candidate_pairs.tsv` and `matching_results.tsv` matching format rules.
+### [2026-09-26] Milestone 8: Phase 9 / v3 — Pareto Blocking, 52-Feature Engineering, LightGBM v3 & Open-Set Calibration
+- **Copilot PR Review & Correctness Fixes**:
+  - Fixed leading-zero US ZIP code anchor bug across `src/normalize.py`, `src/blocking_v2.py`, `src/features_v2.py`, `src/train_lgbm_v2.py`, and the entire v3 suite: `NOT (LENGTH(anchor) = 4 AND CAST(anchor AS INTEGER) BETWEEN 1900 AND 2026)`. Recovers valid Northeast US ZIP codes (e.g., 02138, 01923).
+  - Fixed S2/S3 segment evaluation bug in `src/tune_threshold.py` and `src/tune_threshold_v2.py`: partitions full ground truth by target prefix (`S2-`, `S3-`) so blocked-out true matches and zero-candidate S1s are properly counted as false negatives.
+  - Implemented missing sub-segment audits and error reports in `src/tune_threshold_v2.py` (`phase7_error_report.json`, `phase7_error_samples.json`).
+  - Added strict null, NaN, and Inf validation (`pl.is_infinite()`, `bad_counts`) across feature pipelines (`features_v2.py`, `features_v3.py`, `train_lgbm_v3.py`).
+- **Pareto-Optimal Adaptive Blocking v3 (`src/blocking_v3.py`)**:
+  - Dropped low-density noisy passes K, L, N, O (<1.5% incremental density, eliminating ~60k noisy candidates).
+  - Fixed Pass D: replaced unsorted address string join with **Pass S** (sorted address tokens, DF <= 25), capturing 34,995 high-density pairs (16.46% standalone recall).
+  - Added structured address anchors: **Pass P** (postal prefix 3 chars + rare address token DF <= 25, 12,764 pairs) and **Pass Q** (house number + rare address token DF <= 25, 16,331 pairs).
+  - **Union 3 (C+S+E+F+H+I+J+M+P+Q)**:
+    - **Candidate Recall: 71.93%** (+2.23 pp gain over Union 2's 69.70%), capturing **124,737 true matches** (+3,866 recovered).
+    - **Candidate Pairs: 1,469,557** (Mean: 30.0 / S1, Median: 14, P95: 105, P99: 220, Max: 541).
+    - Positive True Match Density: **8.49%**.
+    - Runtime: **39.2s** end-to-end in DuckDB.
+    - Exported: `outputs/val_candidate_pairs_v4.tsv` (36.13 MB).
+- **Pairwise Feature Engineering v3 (`src/features_v3.py`)**:
+  - Extracted 52 pairwise features on 1,469,557 candidate pairs in 87.6s.
+  - 12 provenance features (Passes C, S, E, F, H, I, J, M, P, Q, TFIDF + pass count), 3 metadata (`same_country`, `cand_is_s2`, `s1_cand_count_log`), 19 name features (including `name_prefix_ratio` and `shared_rare_token_count`), 18 address features (including `addr_house_number_match`).
+  - Audit: 0 nulls, 0 NaNs, 0 Infs across all 52 features.
+  - Artifact: `outputs/val_pair_features_v3.parquet` (54.08 MB).
+- **Retrained LightGBM Model v3 (`src/train_lgbm_v3.py`)**:
+  - Generated 1,501,339 training candidate pairs across 49,999 isolated training S1 entities (`configs/train_s1_ids.parquet`).
+  - Trained GBDT with 90/10 S1-isolated split; early stopping at iteration 1,466 with internal validation binary logloss = **0.014662** (improved over v2's 0.016571).
+  - Verified 0 nulls, 0 NaNs, 0 Infs in `outputs/train_pair_features_v3.parquet`.
+  - Saved: `models/lgbm_pairwise_v3.txt` & `models/lgbm_pairwise_v3.pkl`.
+- **Global Threshold Optimization & Open-Set Validation (`src/tune_threshold_v3.py`)**:
+  - Adhered strictly to competition open-set rule: single global decision threshold across all countries without country-keyed decision branching.
+  - Evaluated on the held-out 50,000 S1 validation set (1.47M pairs).
+  - **Optimal Global Threshold: T* = 0.64  |  Macro F0.5 = 0.8320** (+0.0254 / +2.54 pp gain over Phase 7's 0.8066!).
+  - **Macro Precision = 0.9095** (+1.59 pp over 0.8936).
+  - **Macro Recall = 0.6958** (+3.75 pp over 0.6583).
+  - **Total Predicted Matches = 120,777**.
+  - **Singleton Accuracy = 0.9323** (2,602 / 2,791 singletons correctly predicted empty).
+  - Comprehensive Sub-Segment Breakdown:
+    - US (30,000 S1): Macro F0.5 = **0.8629** (Precision = 0.9380, Recall = 0.7231).
+    - India (20,000 S1): Macro F0.5 = **0.7856** (Precision = 0.8667, Recall = 0.6548).
+    - S2 Targets: Macro F0.5 = **0.8031**.
+    - S3 Targets: Macro F0.5 = **0.7637**.
+    - Non-Singletons (47,209 S1): Macro F0.5 = **0.8261**.
+  - Artifacts:
+    - `outputs/phase9_threshold_tuning_report.json`
+    - `outputs/phase9_error_report.json`
+    - `outputs/phase9_error_samples.json`
+    - `outputs/phase8_feature_importance.json`
+
+### [Pending] Milestone 9: Test Inference & Final Submission Generation
+- Apply Union 3 blocking to test set (`test_source1.tsv` vs `test_source2.tsv` + `test_source3.tsv`) using `src/blocking_v3.py` logic.
+- Extract 52 pairwise features using `src/features_v3.py` logic.
+- Score test pairs with `models/lgbm_pairwise_v3.txt` at global optimal threshold T* = 0.64.
+- Generate and validate `candidate_pairs.tsv` and `matching_results.tsv` using `utils/validate_submission.py`.
 

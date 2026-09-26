@@ -64,14 +64,16 @@ Completed:
 - Phase 5 pairwise feature engineering
 - Phase 6 LightGBM training (Macro F0.5=0.6961 at T*=0.56 on Union 1)
 - Phase 7 Advanced Scalable Blocking v2, Features v2 & Retrained LightGBM Model v2 (Macro F0.5=0.8066 at T*=0.74 on Union 2)
+- Copilot PR review correctness fixes applied across all pipelines (v1, v2, v3): leading-zero ZIP anchor recovery (`NOT (LENGTH(m)=4 AND CAST(m AS INTEGER) BETWEEN 1900 AND 2026)`), S2/S3 full ground-truth segmentation, NaN/Inf validation, and complete sub-segment audits.
+- Phase 9 / v3: Pareto-Optimal Adaptive Blocking v3 (Passes C, S, E, F, H, I, J, M, P, Q; 71.93% candidate recall, 1.47M pairs in 39s), 52-Feature Engineering v3, Retrained LightGBM Model v3 (internal val logloss = 0.014662), and Open-Set Global Threshold Calibration (Macro F0.5 = **0.8320** at global T* = 0.64).
 
 Not yet completed:
-- Test-set candidate blocking (Union 2) → `candidate_pairs.tsv`
-- Test-set pairwise feature extraction & scoring with `models/lgbm_pairwise_v2.txt` at T*=0.74 → `matching_results.tsv`
-- Submission validation script execution
+- Test-set candidate blocking (Union 3) → `candidate_pairs.tsv`
+- Test-set pairwise feature extraction (52 features) & scoring with `models/lgbm_pairwise_v3.txt` at global T* = 0.64 → `matching_results.tsv`
+- Submission validation script execution (`utils/validate_submission.py`)
 - Final competition submission package
 
-The next task is Phase 8: run test-time inference pipeline to generate `candidate_pairs.tsv` and `matching_results.tsv` using the retrained model at T*=0.74.
+The next task is Phase 10: run production test-time inference pipeline to generate `candidate_pairs.tsv` and `matching_results.tsv` using `blocking_v3`, `features_v3`, and `models/lgbm_pairwise_v3.txt` at $T^* = 0.64$.
 
 ---
 
@@ -742,24 +744,105 @@ Artifacts:
 
 ---
 
-# 15. Immediate Next Task — Phase 8: Test Inference & Final Submission
+# 15. Phase 9 — Pareto-Optimal Blocking v3, 52-Feature Engineering, Retrained LightGBM v3 & Open-Set Calibration
+
+### Background & Diagnosis of v3 Plateau
+Empirical diagnostic analysis of Phase 7 (Union 2) and exploratory passes revealed key insights:
+1. Low-density passes K, L, N, O added ~60k noisy candidate pairs for fewer than 422 true hits (<1.5% density).
+2. Pass D in earlier versions tested unsorted address strings (`s1.norm_addr = t.norm_addr`), missing permutations. Sorting address tokens (**Pass S**, DF <= 25) instantly recovered thousands of matches at high precision.
+3. Structured address anchors (**Pass P**: postal prefix + rare address token; **Pass Q**: house number + rare address token) captured address-dominant variations where names diverged.
+4. Heavy char n-gram TF-IDF fallback over 10M records incurred severe CPU latency (20+ minutes) and was safely disabled, as the 10 core SQL passes alone reached 71.93% recall in 17 seconds.
+5. Copilot PR correctness review identified and resolved:
+   - Leading-zero US ZIP codes (e.g. 02138, 01923) dropped by `1900 <= int(anchor) <= 2026` year filter. Fixed to: `NOT (LENGTH(anchor) = 4 AND CAST(anchor AS INTEGER) BETWEEN 1900 AND 2026)`.
+   - S2/S3 sub-segment evaluation partitioned the full ground truth by target prefix (`S2-`, `S3-`), correctly counting blocked-out pairs as false negatives.
+   - NaN / Inf / null checks across feature pipelines (`pl.is_infinite()`, `bad_counts`).
+
+### Blocking v3 Architecture (`src/blocking_v3.py`)
+- **Passes**: C (Exact Name), S (Sorted Address Tokens, DF <= 25), E (Sorted Name Tokens), F (Rare Name Token, DF <= 100), H (Rare Address Token, DF <= 30), I (Numeric Anchor ZIP/PIN, DF <= 200), J (Core Business Name, DF <= 50), M (Composite Rare Name Token Pair, DF <= 20), P (Postal Prefix + Rare Address, DF <= 25), Q (House Number + Rare Address, DF <= 25).
+- **Union 3 Validation Results**:
+  - Candidate Pairs: **1,469,557** (Mean: 30.0 / S1, Median: 14, P95: 105, P99: 220, Max: 541).
+  - True Matches Captured: **124,737** (+3,866 over Union 2's 120,871).
+  - Candidate Recall: **71.93%** (+2.23 pp over Union 2).
+  - Incremental Positive Density: **8.49%**.
+  - DuckDB Runtime: **39.2s** end-to-end.
+  - Exported File: `outputs/val_candidate_pairs_v4.tsv` (36.13 MB).
+
+### Feature Engineering v3 (`src/features_v3.py`)
+Extracted 52 pairwise numeric features across 1,469,557 candidate pairs in 87.6s:
+- **12 Provenance Features**: `blocked_by_pass_c`, `blocked_by_pass_s`, `blocked_by_pass_e`, `blocked_by_pass_f`, `blocked_by_pass_h`, `blocked_by_pass_i`, `blocked_by_pass_j`, `blocked_by_pass_m`, `blocked_by_pass_p`, `blocked_by_pass_q`, `blocked_by_pass_tfidf`, `num_blocking_passes`.
+- **3 Metadata Features**: `same_country`, `cand_is_s2`, `s1_cand_count_log`.
+- **19 Name Features**: Exact match, fuzz ratio, token sort ratio, token set ratio, partial ratio, Jaro-Winkler, Levenshtein, token overlap, token Jaccard, token Dice, char 3-gram Jaccard, length diff, length ratio, S1/cand lengths, missing flags, plus new: `name_prefix_ratio` (token prefix match ratio) and `shared_rare_token_count`.
+- **18 Address Features**: Exact match, fuzz ratio, token sort ratio, token set ratio, Jaro-Winkler, Levenshtein, token overlap, token Jaccard, token Dice, char 3-gram Jaccard, length diff, length ratio, S1/cand lengths, missing flags, `both_addr_present`, plus new: `addr_house_number_match` (leading house/building number exact match).
+- **Cleanliness Audit**: 0 nulls, 0 NaNs, 0 Infs across all 52 feature columns.
+- Exported File: `outputs/val_pair_features_v3.parquet` (54.08 MB).
+
+### Retrained LightGBM Model v3 (`src/train_lgbm_v3.py`)
+- Training Candidates: 1,501,339 pairs generated on 49,999 isolated training S1 entities (`configs/train_s1_ids.parquet`).
+- Cleanliness Audit: 0 nulls, 0 NaNs, 0 Infs in `outputs/train_pair_features_v3.parquet`.
+- GBDT Architecture: 90/10 S1-isolated split, learning rate 0.04, num_leaves 63, colsample 0.80, subsample 0.80.
+- Training Result: Early stopping at iteration **1,466**, internal validation binary logloss = **0.014662** (improved over v2's 0.016571).
+- Saved Models: `models/lgbm_pairwise_v3.txt` & `models/lgbm_pairwise_v3.pkl`.
+
+### Global Threshold Optimization & Validation Audit (`src/tune_threshold_v3.py`)
+- **Open-Set Compliance**: Single global decision threshold $T^*$ across all countries without country-keyed decision branching (compliant with official problem statement rule).
+- **Optimal Threshold**: **T* = 0.64**
+- **Overall Macro F0.5**: **0.8320** (+0.0254 / +2.54 pp gain over Phase 7's 0.8066, exceeding the 0.8300 milestone target!).
+- **Macro Precision**: **0.9095** (+1.59 pp over Phase 7's 0.8936).
+- **Macro Recall**: **0.6958** (+3.75 pp over Phase 7's 0.6583).
+- **Predicted Matches**: 120,777.
+- **Singleton Confidence Gate**: $G^* = 0.00$ (singleton accuracy = 93.23%, 2,602 / 2,791 singletons correctly predicted empty).
+- **Sub-Segment Audits**:
+  - US (30,000 S1): Macro F0.5 = **0.8629** (Precision = 0.9380, Recall = 0.7231).
+  - India (20,000 S1): Macro F0.5 = **0.7856** (Precision = 0.8667, Recall = 0.6548).
+  - S2 Targets: Macro F0.5 = **0.8031**.
+  - S3 Targets: Macro F0.5 = **0.7637**.
+  - Non-Singletons (47,209 S1): Macro F0.5 = **0.8261**.
+
+### Validation Progression Across Iterations
+
+| Metric | Phase 6 (Union 1) | Phase 7 (Union 2) | Phase 9 / v3 (Union 3) | Total Gain (vs Phase 6) |
+|:---|:---:|:---:|:---:|:---:|
+| **Candidate Blocking Recall** | 52.09% | 69.70% | **71.93%** | **+19.84 pp** |
+| **Candidate Pairs / S1** | 22.4 | 29.9 | **30.0** | +7.6 cands/S1 |
+| **Validation Optimal Threshold** | T* = 0.56 | T* = 0.74 | **T* = 0.64** | Calibrated |
+| **Macro F0.5 (Primary Metric)** | **0.6961** | **0.8066** | **0.8320** | **+0.1359 (+13.59 pp)** |
+| **Macro Precision** | 0.8122 | 0.8936 | **0.9095** | **+0.0973 (+9.73 pp)** |
+| **Macro Recall** | 0.4571 | 0.6583 | **0.6958** | **+0.2387 (+23.87 pp)** |
+| **US Macro F0.5** | 0.7436 | 0.8353 | **0.8629** | **+0.1193 (+11.93 pp)** |
+| **India Macro F0.5** | 0.6250 | 0.7637 | **0.7856** | **+0.1606 (+16.06 pp)** |
+| **Predicted Matches** | 98,157 | 113,719 | **120,777** | +22,620 matches |
+
+Artifacts:
+- `outputs/val_candidate_pairs_v4.tsv`
+- `outputs/blocking_v3_report.json`
+- `outputs/val_pair_features_v3.parquet`
+- `outputs/train_pair_features_v3.parquet`
+- `models/lgbm_pairwise_v3.txt` & `models/lgbm_pairwise_v3.pkl`
+- `outputs/phase9_threshold_tuning_report.json`
+- `outputs/phase9_error_report.json`
+- `outputs/phase9_error_samples.json`
+- `outputs/phase8_feature_importance.json`
+
+---
+
+# 16. Immediate Next Task — Phase 10: Test Inference & Final Submission
 
 Generate final competition submission files on test data:
 
 ```text
 Load full test S1 entities (test_source1.tsv)
     ↓
-Run Union 2 blocking (Passes C+D+E+F+H+I+J) against targets (test_source2 + test_source3)
+Run Union 3 blocking (Passes C, S, E, F, H, I, J, M, P, Q) against test targets (test_source2 + test_source3)
     ↓
 Export candidate_pairs.tsv (raw candidate pool for submission)
     ↓
-Extract 44 pairwise features (src/features_v2.py logic)
+Extract 52 pairwise features (src/features_v3.py logic)
     ↓
-Score pairs with models/lgbm_pairwise_v2.txt at optimal threshold T* = 0.74
+Score pairs with models/lgbm_pairwise_v3.txt at global threshold T* = 0.64
     ↓
-Generate matching_results.tsv (predicted matches where prob >= 0.74)
+Generate matching_results.tsv (predicted matches where prob >= 0.64)
     ↓
-Validate submission formats strictly against Amazon rules
+Validate submission formats with utils/validate_submission.py
     ↓
 Package and Submit
 ```
@@ -767,13 +850,13 @@ Package and Submit
 Key constraints:
 - `matching_results.tsv` must be a strict subset of `candidate_pairs.tsv`.
 - Exactly one row per S1 entity; empty string for no matches.
-- No cross-S1-duplicate target IDs within a row.
-- France appears only in test — no ground truth. The classifier will extrapolate via language-agnostic features (Jaro-Winkler, Levenshtein, token set ratio, n-gram Jaccard).
+- No duplicate target IDs within a row.
+- France appears only in test — no ground truth. The classifier will extrapolate via language-agnostic features (Jaro-Winkler, Levenshtein, token set ratio, n-gram Jaccard, house number match, prefix ratio).
 - Do not change T* without re-evaluating on the validation set.
 
 ---
 
-# 16. Final Submission Requirements
+# 17. Final Submission Requirements
 
 Final files must include:
 
@@ -791,7 +874,7 @@ Rules:
 
 ---
 
-# 17. Current Project Structure
+# 18. Current Project Structure
 
 ```text
 amazon-ml-challenge/
@@ -802,37 +885,51 @@ amazon-ml-challenge/
 │   ├── lgbm_pairwise.txt           # Phase 6 baseline model (Macro F0.5 = 0.6961)
 │   ├── lgbm_pairwise.pkl
 │   ├── lgbm_pairwise_v2.txt        # Phase 7 retrained model (Macro F0.5 = 0.8066)
-│   └── lgbm_pairwise_v2.pkl
+│   ├── lgbm_pairwise_v2.pkl
+│   ├── lgbm_pairwise_v3.txt        # Phase 9 production model (Macro F0.5 = 0.8320)
+│   └── lgbm_pairwise_v3.pkl
 ├── outputs/
 │   ├── val_candidate_pairs_v3.tsv  # Union 2 candidate pairs (1,461,447 rows)
-│   ├── blocking_v2_report.json     # Union 2 candidate statistics & recall
-│   ├── val_pair_features_v2.parquet# Validation features (44 cols, 1.46M rows)
-│   ├── train_pair_features_v2.parquet # Training features (44 cols, 1.49M rows)
-│   ├── phase7_threshold_tuning_report.json # Threshold sweep report (T* = 0.74)
-│   └── phase7_feature_importance.json    # Feature gain ranking
+│   ├── val_candidate_pairs_v4.tsv  # Union 3 candidate pairs (1,469,557 rows)
+│   ├── blocking_v2_report.json     # Union 2 blocking report
+│   ├── blocking_v3_report.json     # Union 3 blocking report (71.93% recall)
+│   ├── val_pair_features_v2.parquet# Validation features v2 (44 cols, 1.46M rows)
+│   ├── val_pair_features_v3.parquet# Validation features v3 (52 cols, 1.47M rows)
+│   ├── train_pair_features_v2.parquet # Training features v2 (44 cols, 1.49M rows)
+│   ├── train_pair_features_v3.parquet # Training features v3 (52 cols, 1.50M rows)
+│   ├── phase7_threshold_tuning_report.json # Phase 7 tuning report (T* = 0.74)
+│   ├── phase9_threshold_tuning_report.json # Phase 9 tuning report (T* = 0.64, F0.5 = 0.8320)
+│   ├── phase9_error_report.json    # Phase 9 error analysis report
+│   ├── phase9_error_samples.json   # Phase 9 top false positives & false negatives
+│   └── phase8_feature_importance.json # Phase 9 LightGBM feature gain ranking
 ├── src/
 │   ├── audit.py
-│   ├── normalize.py
+│   ├── normalize.py                # Text normalization with French suffixes & ZIP fix
 │   ├── blocking.py                 # Baseline blocking
-│   ├── blocking_v2.py              # Phase 7 Union 2 blocking (C, D, E, F, H, I, J)
+│   ├── blocking_v2.py              # Phase 7 Union 2 blocking
+│   ├── blocking_v3.py              # Phase 9 Union 3 blocking (C, S, E, F, H, I, J, M, P, Q)
 │   ├── features.py                 # Baseline features (41 cols)
 │   ├── features_v2.py              # Phase 7 features (44 cols)
+│   ├── features_v3.py              # Phase 9 features (52 cols)
 │   ├── train_lgbm.py               # Baseline LightGBM training
 │   ├── train_lgbm_v2.py            # Phase 7 LightGBM retraining
+│   ├── train_lgbm_v3.py            # Phase 9 LightGBM retraining (52 cols, logloss 0.014662)
 │   ├── tune_threshold.py           # Baseline threshold tuning
 │   ├── tune_threshold_v2.py        # Phase 7 threshold tuning
+│   ├── tune_threshold_v3.py        # Phase 9 open-set global threshold calibration
 │   ├── matcher.py
 │   └── evaluate.py
 ├── reports_instructions/
 │   ├── HANDOFF.md
-│   └── documentation_rules.md
+│   ├── documentation_rules.md
+│   └── pr_changes.md
 ├── GPT-CHANGELOG.md
 └── requirements.txt
 ```
 
 ---
 
-# 18. What NOT To Do
+# 19. What NOT To Do
 
 Do not:
 - redo completed audits without a specific reason
@@ -846,36 +943,46 @@ Do not:
 - geocode addresses or call external APIs
 - optimize accuracy/F1 instead of Macro F0.5
 - force one-to-one matching (multiple target matches per S1 are frequent in the dataset)
+- hard-code country branches in test decision rules (violates open-set generalizability)
 
 ---
 
-# 19. Current Decision Log
+# 20. Current Decision Log
 
 1. Exact matching established the primary bottleneck as candidate recall.
 2. Conservative normalization was retained because it improved recall without observed precision loss.
-3. Country-aware blocking is configurable; training's zero cross-country matches are not treated as a universal hard rule.
-4. Sorted-token blocking was retained because it added meaningful recall for a small candidate increase.
-5. Rare-token blocking was retained because it produced the strongest incremental recall improvement.
-6. Character 3-gram MinHash LSH was evaluated and discarded due to high memory footprint (~7GB) and low precision density relative to address/PIN passes.
-7. Address rare-token blocking (Pass H, DF <= 30) added +17.43% standalone recall at high precision (~2.2 cands/S1).
-8. Numeric-anchor blocking (Pass I, 5-6 digit PIN/ZIP codes) added +4.65% standalone recall targeting true postal codes.
-9. Selective core-name sorted-token blocking (Pass J, DF <= 50, len >= 5) added +42.86% standalone recall at 29.58% density.
-10. Union 2 (C+D+E+F+H+I+J) reached 69.70% candidate recall (+17.61 pp) while maintaining a compact candidate density of 29.9 / S1.
-11. Retrained LightGBM model v2 achieved **Macro F0.5 = 0.8066** at **T* = 0.74** on the held-out validation set.
-12. Model v2 is frozen as the primary submission candidate for Phase 8 test inference.
+3. French corporate suffixes (`sarl`, `sas`, `sci`, `eurl`, `selarl`, `sa`, `gie`) and address abbreviations added to `src/normalize.py` for open-set generalization.
+4. Country-aware blocking is configurable; training's zero cross-country matches are not treated as a universal hard rule.
+5. Sorted-token blocking was retained because it added meaningful recall for a small candidate increase.
+6. Rare-token blocking was retained because it produced the strongest incremental recall improvement.
+7. Character 3-gram MinHash LSH was evaluated and discarded due to high memory footprint (~7GB) and low precision density relative to address/PIN passes.
+8. Address rare-token blocking (Pass H, DF <= 30) added +17.43% standalone recall at high precision (~2.2 cands/S1).
+9. Leading-zero ZIP code bug fixed across all scripts: `NOT (LENGTH(anchor) = 4 AND CAST(anchor AS INTEGER) BETWEEN 1900 AND 2026)` recovers valid US ZIP codes (e.g. 02138, 01923).
+10. Sorted address token blocking (**Pass S**, DF <= 25) replaced unsorted Pass D, adding +34,995 high-density pairs (16.46% standalone recall).
+11. Structured address anchors (**Pass P**: postal prefix + rare address; **Pass Q**: house number + rare address) added +29k high-density pairs.
+12. Low-density passes K, L, N, O dropped (<1.5% incremental density, eliminating ~60k noisy candidates).
+13. Heavy char n-gram TF-IDF fallback disabled by default due to 20+ minute CPU latency; 10 core SQL passes achieve 71.93% recall in 39s.
+14. Union 3 (C+S+E+F+H+I+J+M+P+Q) reached **71.93% candidate recall** (+2.23 pp) while maintaining compact candidate density of 30.0 / S1 (1,469,557 pairs).
+15. 52 pairwise features extracted in 87.6s, with 0 nulls, 0 NaNs, and 0 Infs verified across all columns.
+16. Retrained LightGBM model v3 achieved **Macro F0.5 = 0.8320** at **global T* = 0.64** on the held-out validation set.
+17. Open-set compliance verified: single global decision threshold ($T^* = 0.64$) with zero country branching in decision rules.
+18. Model v3 (`models/lgbm_pairwise_v3.txt`) is frozen as the primary submission model for Phase 10 test inference.
 
 ---
 
-# 20. Handoff Checkpoint
+# 21. Handoff Checkpoint
 
 If continuing, start here:
 
-**Current checkpoint: Phase 7 COMPLETE.**
+**Current checkpoint: Phase 9 / v3 COMPLETE.**
 
 Primary artifacts:
-- `models/lgbm_pairwise_v2.txt` — trained model booster
-- `outputs/val_candidate_pairs_v3.tsv` — validated Union 2 candidates
-- `outputs/phase7_threshold_tuning_report.json` — validation performance at T* = 0.74 (Macro F0.5 = 0.8066)
+- `models/lgbm_pairwise_v3.txt` — trained model booster (1,466 trees, internal val logloss = 0.014662)
+- `models/lgbm_pairwise_v3.pkl`
+- `outputs/val_candidate_pairs_v4.tsv` — validated Union 3 candidates (1,469,557 pairs, 71.93% recall)
+- `outputs/val_pair_features_v3.parquet` — 52 pairwise features (54.08 MB)
+- `outputs/phase9_threshold_tuning_report.json` — validation performance at global T* = 0.64 (**Macro F0.5 = 0.8320**, Precision = 0.9095, Recall = 0.6958)
+- `outputs/phase9_error_report.json` & `outputs/phase9_error_samples.json`
 
-The immediate next task is Phase 8: build the test inference script to generate `candidate_pairs.tsv` and `matching_results.tsv` using `blocking_v2`, `features_v2`, and `models/lgbm_pairwise_v2.txt` at $T^* = 0.74$.
+The immediate next task is Phase 10: build and execute the production test inference script to generate `candidate_pairs.tsv` and `matching_results.tsv` using `blocking_v3`, `features_v3`, and `models/lgbm_pairwise_v3.txt` at global $T^* = 0.64$, and validate via `utils/validate_submission.py`.
 
