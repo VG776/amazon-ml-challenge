@@ -1,11 +1,11 @@
 """
-Phase 9 / v3: Pairwise Feature Engineering for Union 3 Candidate Pairs (Amazon ML Challenge 2026).
+Phase 9 / v3 (feature/saatwik-2): Pairwise Feature Engineering for Union 4 Candidate Pairs.
 
-Updated to match Pareto-Optimal blocking v3 (Phase 9):
-  - Passes: C, S, E, F, H, I, J, M, P, Q, TFIDF (11 passes)
-  - Dropped: K, L, N, O
-  - New features: addr_house_number_match, name_prefix_ratio,
-    shared_rare_token_count, s1_cand_count_log
+Updated to match Pareto-Optimal blocking v3 with Pass R added:
+  - Passes: C, S, E, F, H, I, J, M, P, Q, R, TFIDF (12 passes)
+  - Dropped: K, L, N, O, and 5 zero-gain dead features
+  - New features: delta_addr_sim_to_top1, rank_addr_sim_in_s1, ratio_to_second_best
+    (within-entity learning-to-rank signals grouped by source1_entity_id)
 """
 
 import os
@@ -203,8 +203,8 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
     cand_pairs_count = con.execute("SELECT COUNT(*) FROM raw_candidates").fetchone()[0]
     print(f"Loaded {cand_pairs_count:,} candidate pairs in {time.time() - t0:.2f}s")
 
-    # Compute provenance flags for Phase 9 passes
-    print("\nComputing blocking provenance flags for Passes C, S, E, F, H, I, J, M, P, Q, TFIDF...")
+    # Compute provenance flags for Phase 9 passes (C, S, E, F, H, I, J, M, P, Q, R, TFIDF)
+    print("\nComputing blocking provenance flags for Passes C, S, E, F, H, I, J, M, P, Q, R, TFIDF...")
     t0 = time.time()
 
     # Pass C
@@ -475,7 +475,44 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
           AND s1r.token = tr.token;
     """)
 
-    # TF-IDF candidates: check if any exist in raw_candidates not in SQL passes
+    # Pass R (3-digit postal prefix + 3-char core name prefix, DF <= 50)
+    # Requires: s1_numeric_anchors, target_numeric_anchors, val_s1_core, targets_core tables
+    con.execute(f"""
+        CREATE OR REPLACE TABLE s1_postal3 AS
+        SELECT DISTINCT s1_id, country, LEFT(anchor, 3) AS postal3
+        FROM s1_numeric_anchors WHERE LENGTH(anchor) >= 3;
+
+        CREATE OR REPLACE TABLE target_postal3 AS
+        SELECT DISTINCT entity_id, country, LEFT(anchor, 3) AS postal3
+        FROM target_numeric_anchors WHERE LENGTH(anchor) >= 3;
+
+        CREATE OR REPLACE TABLE s1_core3 AS
+        SELECT entity_id AS s1_id, country, LEFT(core_sorted_name, 3) AS name3
+        FROM val_s1_core WHERE LENGTH(core_sorted_name) >= 3;
+
+        CREATE OR REPLACE TABLE target_core3 AS
+        SELECT entity_id, country, LEFT(core_sorted_name, 3) AS name3
+        FROM targets_core WHERE LENGTH(core_sorted_name) >= 3;
+
+        CREATE OR REPLACE TABLE pass_r_key_df AS
+        SELECT tp.country, tp.postal3, tc.name3, COUNT(DISTINCT tp.entity_id) AS df
+        FROM target_postal3 tp
+        INNER JOIN target_core3 tc ON tp.entity_id = tc.entity_id AND tp.country = tc.country
+        GROUP BY tp.country, tp.postal3, tc.name3;
+
+        CREATE OR REPLACE TABLE pass_r_candidates AS
+        SELECT DISTINCT sp.s1_id, tp.entity_id AS cand_id
+        FROM s1_postal3 sp
+        INNER JOIN s1_core3 sc ON sp.s1_id = sc.s1_id AND sp.country = sc.country
+        INNER JOIN target_postal3 tp ON sp.country = tp.country AND sp.postal3 = tp.postal3
+        INNER JOIN target_core3 tc ON tp.entity_id = tc.entity_id AND tp.country = tc.country
+              AND sc.name3 = tc.name3
+        INNER JOIN pass_r_key_df rdf ON rdf.country = sp.country
+              AND rdf.postal3 = sp.postal3 AND rdf.name3 = sc.name3
+        WHERE rdf.df <= 50;
+    """)
+
+    # TF-IDF candidates: check if any exist in raw_candidates not in SQL passes (including R)
     con.execute("""
         CREATE OR REPLACE TABLE tfidf_candidates AS
         SELECT DISTINCT c.s1_id, c.cand_id
@@ -500,10 +537,12 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
             SELECT 1 FROM pass_p_candidates p WHERE p.s1_id = c.s1_id AND p.cand_id = c.cand_id
         ) AND NOT EXISTS (
             SELECT 1 FROM pass_q_candidates p WHERE p.s1_id = c.s1_id AND p.cand_id = c.cand_id
+        ) AND NOT EXISTS (
+            SELECT 1 FROM pass_r_candidates p WHERE p.s1_id = c.s1_id AND p.cand_id = c.cand_id
         );
     """)
 
-    # Join all provenance
+    # Join all provenance (including Pass R)
     con.execute("""
         CREATE OR REPLACE TABLE candidates_with_provenance AS
         SELECT
@@ -518,6 +557,7 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
             CASE WHEN p_m.cand_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_m,
             CASE WHEN p_p.cand_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_p,
             CASE WHEN p_q.cand_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_q,
+            CASE WHEN p_r.cand_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_r,
             CASE WHEN p_tf.cand_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_tfidf
         FROM raw_candidates c
         LEFT JOIN pass_c_candidates p_c ON c.s1_id = p_c.s1_id AND c.cand_id = p_c.cand_id
@@ -530,6 +570,7 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
         LEFT JOIN pass_m_candidates p_m ON c.s1_id = p_m.s1_id AND c.cand_id = p_m.cand_id
         LEFT JOIN pass_p_candidates p_p ON c.s1_id = p_p.s1_id AND c.cand_id = p_p.cand_id
         LEFT JOIN pass_q_candidates p_q ON c.s1_id = p_q.s1_id AND c.cand_id = p_q.cand_id
+        LEFT JOIN pass_r_candidates p_r ON c.s1_id = p_r.s1_id AND c.cand_id = p_r.cand_id
         LEFT JOIN tfidf_candidates p_tf ON c.s1_id = p_tf.s1_id AND c.cand_id = p_tf.cand_id;
     """)
     print(f"Provenance flags calculated in {time.time() - t0:.2f}s")
@@ -557,7 +598,7 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
             p.blocked_by_pass_m,
             p.blocked_by_pass_p,
             p.blocked_by_pass_q,
-            p.blocked_by_pass_tfidf,
+            p.blocked_by_pass_r,
             COALESCE(s1.norm_name, '') AS s1_name,
             COALESCE(s1.norm_addr, '') AS s1_addr,
             COALESCE(s1.country, '') AS s1_country,
@@ -584,7 +625,7 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
     s1_ids = pairs_table["s1_id"].to_list()
     cand_ids = pairs_table["cand_id"].to_list()
 
-    # Provenance arrays (11 passes)
+    # Provenance arrays (11 active passes + Pass R; blocked_by_pass_tfidf dropped: zero gain)
     blocked_by_c = pairs_table["blocked_by_pass_c"].to_numpy().astype(np.int8)
     blocked_by_s = pairs_table["blocked_by_pass_s"].to_numpy().astype(np.int8)
     blocked_by_e = pairs_table["blocked_by_pass_e"].to_numpy().astype(np.int8)
@@ -595,7 +636,7 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
     blocked_by_m = pairs_table["blocked_by_pass_m"].to_numpy().astype(np.int8)
     blocked_by_p = pairs_table["blocked_by_pass_p"].to_numpy().astype(np.int8)
     blocked_by_q = pairs_table["blocked_by_pass_q"].to_numpy().astype(np.int8)
-    blocked_by_tfidf = pairs_table["blocked_by_pass_tfidf"].to_numpy().astype(np.int8)
+    blocked_by_r = pairs_table["blocked_by_pass_r"].to_numpy().astype(np.int8)
 
     cand_is_s2 = pairs_table["cand_is_s2"].to_numpy().astype(np.int8)
     labels = pairs_table["label"].to_numpy().astype(np.int8)
@@ -609,19 +650,18 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
 
     n = len(s1_ids)
 
-    # num_blocking_passes
+    # num_blocking_passes (C+S+E+F+H+I+J+M+P+Q+R; TF-IDF excluded as dead feature)
     num_passes = (
         blocked_by_c + blocked_by_s + blocked_by_e + blocked_by_f +
         blocked_by_h + blocked_by_i + blocked_by_j +
-        blocked_by_m + blocked_by_p + blocked_by_q + blocked_by_tfidf
+        blocked_by_m + blocked_by_p + blocked_by_q + blocked_by_r
     ).astype(np.int8)
 
-    # Country match
-    same_country = np.array([1 if c1 == c2 and c1 != '' else 0 for c1, c2 in zip(s1_countries, cand_countries)], dtype=np.int8)
-
-    # s1_cand_count_log
+    # s1_cand_count_log (metadata feature)
     s1_cand_count_arr = pairs_table["s1_cand_count"].to_numpy().astype(np.float32)
     s1_cand_count_log = np.log1p(s1_cand_count_arr).astype(np.float32)
+
+    # Country match dropped (same_country = zero gain feature)
 
     # ---- NAME FEATURES ----
     print("  -> Computing Name Similarity Features...")
@@ -714,6 +754,32 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
         if h1 and h2:
             addr_house_number_match[i] = 1 if h1 == h2 else 0
 
+    # ---- WITHIN-ENTITY RELATIVE / LEARNING-TO-RANK FEATURES ----
+    # Grouped by source1_entity_id; give the model ranking signals within each S1's candidate set.
+    print("  -> Computing within-entity relative features (delta_addr_sim_to_top1, rank_addr_sim_in_s1, ratio_to_second_best)...")
+    # Build per-S1 lookup: s1_id -> list of (local_index, addr_token_set_ratio)
+    from collections import defaultdict
+    s1_idx_map = defaultdict(list)  # s1_id -> [(global_index, addr_token_set_ratio)]
+    for idx, sid in enumerate(s1_ids):
+        s1_idx_map[sid].append((idx, float(addr_token_set_ratio[idx])))
+
+    delta_addr_sim_to_top1 = np.zeros(n, dtype=np.float32)
+    rank_addr_sim_in_s1 = np.zeros(n, dtype=np.float32)
+    ratio_to_second_best = np.zeros(n, dtype=np.float32)
+
+    for sid, idx_scores in s1_idx_map.items():
+        scores_only = [s for _, s in idx_scores]
+        sorted_scores = sorted(scores_only, reverse=True)
+        top1 = sorted_scores[0]
+        top2 = sorted_scores[1] if len(sorted_scores) > 1 else top1
+        # Dense rank using sorted unique values
+        unique_sorted = sorted(set(scores_only), reverse=True)
+        rank_map = {v: i + 1 for i, v in enumerate(unique_sorted)}
+        for global_i, score in idx_scores:
+            delta_addr_sim_to_top1[global_i] = top1 - score
+            rank_addr_sim_in_s1[global_i] = float(rank_map[score])
+            ratio_to_second_best[global_i] = score / top2 if top2 > 0.0 else 0.0
+
     print(f"Features computed in {time.time() - t0:.2f}s")
 
     # ---- ASSEMBLE DATAFRAME ----
@@ -722,7 +788,7 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
         "source1_entity_id": s1_ids,
         "target_entity_id": cand_ids,
 
-        # Provenance (11 passes + count)
+        # Provenance (11 active passes + Pass R; tfidf & same_country dropped: zero gain)
         "blocked_by_pass_c": blocked_by_c,
         "blocked_by_pass_s": blocked_by_s,
         "blocked_by_pass_e": blocked_by_e,
@@ -733,15 +799,14 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
         "blocked_by_pass_m": blocked_by_m,
         "blocked_by_pass_p": blocked_by_p,
         "blocked_by_pass_q": blocked_by_q,
-        "blocked_by_pass_tfidf": blocked_by_tfidf,
+        "blocked_by_pass_r": blocked_by_r,
         "num_blocking_passes": num_passes,
 
-        # Metadata
-        "same_country": same_country,
+        # Metadata (same_country dropped: zero gain)
         "cand_is_s2": cand_is_s2,
         "s1_cand_count_log": s1_cand_count_log,
 
-        # Name features (19)
+        # Name features (17, pruned name_s1_is_missing & name_cand_is_missing: zero gain)
         "name_exact_match": name_exact_match,
         "name_fuzz_ratio": name_fuzz_ratio,
         "name_token_sort_ratio": name_token_sort_ratio,
@@ -757,12 +822,10 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
         "name_len_ratio": name_len_ratio,
         "name_s1_len": name_s1_len,
         "name_cand_len": name_cand_len,
-        "name_s1_is_missing": name_s1_is_missing,
-        "name_cand_is_missing": name_cand_is_missing,
         "name_prefix_ratio": name_prefix_ratio,
         "shared_rare_token_count": shared_rare,
 
-        # Address features (18)
+        # Address features (16, pruned addr_s1_is_missing & addr_cand_is_missing: zero gain)
         "addr_exact_match": addr_exact_match,
         "addr_fuzz_ratio": addr_fuzz_ratio,
         "addr_token_sort_ratio": addr_token_sort_ratio,
@@ -777,10 +840,13 @@ def generate_candidate_features_v3(candidate_file: Optional[Path] = None):
         "addr_len_ratio": addr_len_ratio,
         "addr_s1_len": addr_s1_len,
         "addr_cand_len": addr_cand_len,
-        "addr_s1_is_missing": addr_s1_is_missing,
-        "addr_cand_is_missing": addr_cand_is_missing,
         "both_addr_present": both_addr_present,
         "addr_house_number_match": addr_house_number_match,
+
+        # Within-entity relative / learning-to-rank features (NEW)
+        "delta_addr_sim_to_top1": delta_addr_sim_to_top1,
+        "rank_addr_sim_in_s1": rank_addr_sim_in_s1,
+        "ratio_to_second_best": ratio_to_second_best,
 
         # Label
         "label": labels,

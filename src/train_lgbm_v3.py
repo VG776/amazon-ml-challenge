@@ -1,11 +1,11 @@
 """
-Phase 9 / v3: Pairwise LightGBM Training (Amazon ML Challenge 2026).
+Phase 9 / v3 (feature/saatwik-2): Pairwise LightGBM Training (Amazon ML Challenge 2026).
 
-Trains LightGBM classifier on the Phase 9 blocking distribution:
-  Passes: C, S, E, F, H, I, J, M, P, Q, TFIDF (11 passes)
-  Dropped: K, L, N, O
-  New features: addr_house_number_match, name_prefix_ratio,
-    shared_rare_token_count, s1_cand_count_log
+Trains LightGBM classifier on the Phase 9+R blocking distribution:
+  Passes: C, S, E, F, H, I, J, M, P, Q, R, TFIDF (12 passes)
+  Dropped: K, L, N, O, and 5 zero-gain dead features
+  New features: delta_addr_sim_to_top1, rank_addr_sim_in_s1, ratio_to_second_best
+    (within-entity learning-to-rank signals)
 
 Uses 50k training S1 entities (completely isolated from 50k validation S1 entities).
 """
@@ -78,7 +78,7 @@ ADDR_STOPWORDS_SQL = (
 )
 
 FEATURE_COLS: List[str] = [
-    # Provenance (11 passes + count)
+    # Provenance (11 active passes + Pass R; tfidf dropped: zero gain)
     "blocked_by_pass_c",
     "blocked_by_pass_s",
     "blocked_by_pass_e",
@@ -89,13 +89,12 @@ FEATURE_COLS: List[str] = [
     "blocked_by_pass_m",
     "blocked_by_pass_p",
     "blocked_by_pass_q",
-    "blocked_by_pass_tfidf",
+    "blocked_by_pass_r",
     "num_blocking_passes",
-    # Metadata (3)
-    "same_country",
+    # Metadata (2; same_country dropped: zero gain)
     "cand_is_s2",
     "s1_cand_count_log",
-    # Name features (19)
+    # Name features (17; name_s1_is_missing & name_cand_is_missing dropped: zero gain)
     "name_exact_match",
     "name_fuzz_ratio",
     "name_token_sort_ratio",
@@ -111,11 +110,9 @@ FEATURE_COLS: List[str] = [
     "name_len_ratio",
     "name_s1_len",
     "name_cand_len",
-    "name_s1_is_missing",
-    "name_cand_is_missing",
     "name_prefix_ratio",
     "shared_rare_token_count",
-    # Address features (18)
+    # Address features (16; addr_s1_is_missing & addr_cand_is_missing dropped: zero gain)
     "addr_exact_match",
     "addr_fuzz_ratio",
     "addr_token_sort_ratio",
@@ -130,27 +127,35 @@ FEATURE_COLS: List[str] = [
     "addr_len_ratio",
     "addr_s1_len",
     "addr_cand_len",
-    "addr_s1_is_missing",
-    "addr_cand_is_missing",
     "both_addr_present",
     "addr_house_number_match",
+    # Within-entity relative / learning-to-rank features (NEW)
+    "delta_addr_sim_to_top1",
+    "rank_addr_sim_in_s1",
+    "ratio_to_second_best",
 ]
 
 LGBM_PARAMS: Dict[str, Any] = {
     "objective": "binary",
     "metric": "binary_logloss",
     "boosting_type": "gbdt",
-    "learning_rate": 0.04,
+    "learning_rate": 0.035,
     "num_leaves": 63,
     "max_depth": -1,
     "min_child_samples": 50,
-    "feature_fraction": 0.80,
+    "feature_fraction": 0.75,
     "bagging_fraction": 0.80,
     "bagging_freq": 1,
+    "reg_alpha": 0.1,               # L1 regularization: pushes weights to zero, combats overconfidence
+    "reg_lambda": 1.0,              # L2 regularization: shrinks large weights that cause 0.999 FP scores
     "scale_pos_weight": 1.0,
     "random_state": 42,
     "n_jobs": 8,
     "verbose": -1,
+    # Monotonicity: within-entity rank features should never increase match probability as rank worsens
+    # Order matches FEATURE_COLS: delta_addr_sim_to_top1 (-1), rank_addr_sim_in_s1 (-1), ratio_to_second_best (+1)
+    # All other features: 0 (unconstrained)
+    # Note: must be len(FEATURE_COLS) values when set. Injected at training time from _build_monotone_constraints().
 }
 
 
@@ -233,7 +238,7 @@ def generate_training_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
         # Check if cached file has the new columns
         try:
             cached = pl.read_parquet(TRAIN_FEATURES_FILE, n_rows=1)
-            if "blocked_by_pass_s" in cached.columns and "addr_house_number_match" in cached.columns:
+            if "blocked_by_pass_r" in cached.columns and "delta_addr_sim_to_top1" in cached.columns:
                 print(f"\nLoading cached training features from {TRAIN_FEATURES_FILE}...")
                 df = pl.read_parquet(TRAIN_FEATURES_FILE)
                 print(f"  Loaded {len(df):,} training rows with {len(df.columns)} columns.")
@@ -571,7 +576,43 @@ def generate_training_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
           AND s1r.token = tr.token;
     """)
 
-    # Combine union (no TF-IDF for training — it would overfit; set flag to 0)
+    # Pass R (3-digit postal prefix + 3-char core name prefix, DF <= 50)
+    con.execute(f"""
+        CREATE OR REPLACE TABLE tr_s1_postal3 AS
+        SELECT DISTINCT s1_id, country, LEFT(anchor, 3) AS postal3
+        FROM tr_s1_numeric_anchors WHERE LENGTH(anchor) >= 3;
+
+        CREATE OR REPLACE TABLE tr_target_postal3 AS
+        SELECT DISTINCT entity_id, country, LEFT(anchor, 3) AS postal3
+        FROM tr_target_numeric_anchors WHERE LENGTH(anchor) >= 3;
+
+        CREATE OR REPLACE TABLE tr_s1_core3 AS
+        SELECT entity_id AS s1_id, country, LEFT(core_sorted_name, 3) AS name3
+        FROM tr_val_s1_core WHERE LENGTH(core_sorted_name) >= 3;
+
+        CREATE OR REPLACE TABLE tr_target_core3 AS
+        SELECT entity_id, country, LEFT(core_sorted_name, 3) AS name3
+        FROM tr_targets_core WHERE LENGTH(core_sorted_name) >= 3;
+
+        CREATE OR REPLACE TABLE tr_pass_r_key_df AS
+        SELECT tp.country, tp.postal3, tc.name3, COUNT(DISTINCT tp.entity_id) AS df
+        FROM tr_target_postal3 tp
+        INNER JOIN tr_target_core3 tc ON tp.entity_id = tc.entity_id AND tp.country = tc.country
+        GROUP BY tp.country, tp.postal3, tc.name3;
+
+        CREATE OR REPLACE TABLE tr_pass_r AS
+        SELECT DISTINCT sp.s1_id, tp.entity_id AS cand_id
+        FROM tr_s1_postal3 sp
+        INNER JOIN tr_s1_core3 sc ON sp.s1_id = sc.s1_id AND sp.country = sc.country
+        INNER JOIN tr_target_postal3 tp ON sp.country = tp.country AND sp.postal3 = tp.postal3
+        INNER JOIN tr_target_core3 tc ON tp.entity_id = tc.entity_id AND tp.country = tc.country
+              AND sc.name3 = tc.name3
+        INNER JOIN tr_pass_r_key_df rdf ON rdf.country = sp.country
+              AND rdf.postal3 = sp.postal3 AND rdf.name3 = sc.name3
+        WHERE rdf.df <= 50;
+    """)
+
+    # Combine union (no TF-IDF for training; Pass R included)
     con.execute("""
         CREATE OR REPLACE TABLE tr_candidate_pairs AS
         SELECT
@@ -586,20 +627,21 @@ def generate_training_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
             MAX(is_m) AS blocked_by_pass_m,
             MAX(is_p) AS blocked_by_pass_p,
             MAX(is_q) AS blocked_by_pass_q,
-            0 AS blocked_by_pass_tfidf,
+            MAX(is_r) AS blocked_by_pass_r,
             (MAX(is_c)+MAX(is_s)+MAX(is_e)+MAX(is_f)+MAX(is_h)+MAX(is_i)+MAX(is_j)+
-             MAX(is_m)+MAX(is_p)+MAX(is_q)) AS num_blocking_passes
+             MAX(is_m)+MAX(is_p)+MAX(is_q)+MAX(is_r)) AS num_blocking_passes
         FROM (
-            SELECT s1_id, cand_id, 1 AS is_c, 0 AS is_s, 0 AS is_e, 0 AS is_f, 0 AS is_h, 0 AS is_i, 0 AS is_j, 0 AS is_m, 0 AS is_p, 0 AS is_q FROM tr_pass_c UNION ALL
-            SELECT s1_id, cand_id, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 FROM tr_pass_s UNION ALL
-            SELECT s1_id, cand_id, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 FROM tr_pass_e UNION ALL
-            SELECT s1_id, cand_id, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 FROM tr_pass_f UNION ALL
-            SELECT s1_id, cand_id, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 FROM tr_pass_h UNION ALL
-            SELECT s1_id, cand_id, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 FROM tr_pass_i UNION ALL
-            SELECT s1_id, cand_id, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0 FROM tr_pass_j UNION ALL
-            SELECT s1_id, cand_id, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0 FROM tr_pass_m UNION ALL
-            SELECT s1_id, cand_id, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0 FROM tr_pass_p UNION ALL
-            SELECT s1_id, cand_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 FROM tr_pass_q
+            SELECT s1_id, cand_id, 1 AS is_c, 0 AS is_s, 0 AS is_e, 0 AS is_f, 0 AS is_h, 0 AS is_i, 0 AS is_j, 0 AS is_m, 0 AS is_p, 0 AS is_q, 0 AS is_r FROM tr_pass_c UNION ALL
+            SELECT s1_id, cand_id, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 FROM tr_pass_s UNION ALL
+            SELECT s1_id, cand_id, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 FROM tr_pass_e UNION ALL
+            SELECT s1_id, cand_id, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 FROM tr_pass_f UNION ALL
+            SELECT s1_id, cand_id, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 FROM tr_pass_h UNION ALL
+            SELECT s1_id, cand_id, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 FROM tr_pass_i UNION ALL
+            SELECT s1_id, cand_id, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 FROM tr_pass_j UNION ALL
+            SELECT s1_id, cand_id, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0 FROM tr_pass_m UNION ALL
+            SELECT s1_id, cand_id, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0 FROM tr_pass_p UNION ALL
+            SELECT s1_id, cand_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0 FROM tr_pass_q UNION ALL
+            SELECT s1_id, cand_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 FROM tr_pass_r
         ) GROUP BY s1_id, cand_id;
     """)
 
@@ -622,8 +664,7 @@ def generate_training_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
             p.blocked_by_pass_c, p.blocked_by_pass_s, p.blocked_by_pass_e, p.blocked_by_pass_f,
             p.blocked_by_pass_h, p.blocked_by_pass_i, p.blocked_by_pass_j,
             p.blocked_by_pass_m, p.blocked_by_pass_p, p.blocked_by_pass_q,
-            p.blocked_by_pass_tfidf, p.num_blocking_passes,
-            CASE WHEN s1.country = t.country THEN 1 ELSE 0 END AS same_country,
+            p.blocked_by_pass_r, p.num_blocking_passes,
             t.is_s2 AS cand_is_s2,
             COALESCE(cc.cand_count, 0) AS s1_cand_count,
             COALESCE(s1.norm_name, '') AS s1_name,
@@ -734,6 +775,29 @@ def generate_training_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
         if h1 and h2:
             addr_house_number_match[i] = 1 if h1 == h2 else 0
 
+    # Within-entity relative / learning-to-rank features (mirroring features_v3.py logic)
+    from collections import defaultdict as _ddict
+    _s1_id_list = pairs_pl["source1_entity_id"].to_list()
+    _s1_idx_map = _ddict(list)
+    for _idx, _sid in enumerate(_s1_id_list):
+        _s1_idx_map[_sid].append((_idx, float(addr_token_set_ratio[_idx])))
+
+    delta_addr_sim_to_top1 = np.zeros(n, dtype=np.float32)
+    rank_addr_sim_in_s1 = np.zeros(n, dtype=np.float32)
+    ratio_to_second_best = np.zeros(n, dtype=np.float32)
+
+    for _sid, _idx_scores in _s1_idx_map.items():
+        _scores = [s for _, s in _idx_scores]
+        _sorted = sorted(_scores, reverse=True)
+        _top1 = _sorted[0]
+        _top2 = _sorted[1] if len(_sorted) > 1 else _top1
+        _unique_sorted = sorted(set(_scores), reverse=True)
+        _rank_map = {v: i + 1 for i, v in enumerate(_unique_sorted)}
+        for _gi, _score in _idx_scores:
+            delta_addr_sim_to_top1[_gi] = _top1 - _score
+            rank_addr_sim_in_s1[_gi] = float(_rank_map[_score])
+            ratio_to_second_best[_gi] = _score / _top2 if _top2 > 0.0 else 0.0
+
     train_df = pl.DataFrame({
         "source1_entity_id": pairs_pl["source1_entity_id"],
         "target_entity_id": pairs_pl["target_entity_id"],
@@ -747,9 +811,8 @@ def generate_training_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
         "blocked_by_pass_m": pairs_pl["blocked_by_pass_m"],
         "blocked_by_pass_p": pairs_pl["blocked_by_pass_p"],
         "blocked_by_pass_q": pairs_pl["blocked_by_pass_q"],
-        "blocked_by_pass_tfidf": pairs_pl["blocked_by_pass_tfidf"],
+        "blocked_by_pass_r": pairs_pl["blocked_by_pass_r"],
         "num_blocking_passes": pairs_pl["num_blocking_passes"],
-        "same_country": pairs_pl["same_country"],
         "cand_is_s2": pairs_pl["cand_is_s2"],
         "s1_cand_count_log": s1_cand_count_log,
         "name_exact_match": name_exact_match,
@@ -767,8 +830,6 @@ def generate_training_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
         "name_len_ratio": name_len_ratio,
         "name_s1_len": name_s1_len,
         "name_cand_len": name_cand_len,
-        "name_s1_is_missing": name_s1_is_missing,
-        "name_cand_is_missing": name_cand_is_missing,
         "name_prefix_ratio": name_prefix_ratio,
         "shared_rare_token_count": shared_rare,
         "addr_exact_match": addr_exact_match,
@@ -785,10 +846,12 @@ def generate_training_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
         "addr_len_ratio": addr_len_ratio,
         "addr_s1_len": addr_s1_len,
         "addr_cand_len": addr_cand_len,
-        "addr_s1_is_missing": addr_s1_is_missing,
-        "addr_cand_is_missing": addr_cand_is_missing,
         "both_addr_present": both_addr_present,
         "addr_house_number_match": addr_house_number_match,
+        # Within-entity relative features
+        "delta_addr_sim_to_top1": delta_addr_sim_to_top1,
+        "rank_addr_sim_in_s1": rank_addr_sim_in_s1,
+        "ratio_to_second_best": ratio_to_second_best,
         "label": pairs_pl["label"],
     })
 
@@ -813,8 +876,40 @@ def generate_training_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
     return train_df
 
 
+def _build_monotone_constraints() -> List[int]:
+    """Build LightGBM monotone_constraints vector matching FEATURE_COLS order.
+
+    Rules:
+    - delta_addr_sim_to_top1: -1  (higher gap -> less likely to be true match)
+    - rank_addr_sim_in_s1:    -1  (higher rank number -> worse candidate -> lower P)
+    - ratio_to_second_best:   +1  (higher ratio -> better relative candidate -> higher P)
+    - addr_token_set_ratio, addr_token_jaccard, addr_token_dice: +1 (higher addr similarity -> higher P)
+    - name_fuzz_ratio, name_token_set_ratio: +1 (higher name similarity -> higher P)
+    - all other features:      0  (unconstrained)
+    """
+    positive_monotonic = {
+        "ratio_to_second_best",
+        "addr_token_set_ratio",
+        "addr_token_jaccard",
+        "addr_token_dice",
+        "name_fuzz_ratio",
+        "name_token_set_ratio",
+    }
+    constraints = []
+    for feat in FEATURE_COLS:
+        if feat == "delta_addr_sim_to_top1":
+            constraints.append(-1)
+        elif feat == "rank_addr_sim_in_s1":
+            constraints.append(-1)
+        elif feat in positive_monotonic:
+            constraints.append(1)
+        else:
+            constraints.append(0)
+    return constraints
+
+
 def train_lightgbm(train_df: pl.DataFrame) -> lgb.Booster:
-    print("\n[3/4] Training LightGBM classifier on Phase 9 candidate features...")
+    print("\n[3/4] Training LightGBM classifier on Phase 9+R candidate features...")
 
     s1_series = train_df["source1_entity_id"].to_numpy()
     unique_s1 = np.unique(s1_series)
@@ -840,13 +935,18 @@ def train_lightgbm(train_df: pl.DataFrame) -> lgb.Booster:
     dtrain = lgb.Dataset(X_train, label=y_train, feature_name=FEATURE_COLS, free_raw_data=False)
     dval = lgb.Dataset(X_val, label=y_val, feature_name=FEATURE_COLS, reference=dtrain, free_raw_data=False)
 
+    # Inject monotone constraints for within-entity ranking features
+    params_with_monotone = dict(LGBM_PARAMS)
+    params_with_monotone["monotone_constraints"] = _build_monotone_constraints()
+    params_with_monotone["monotone_constraints_method"] = "advanced"  # smoother than basic
+
     callbacks = [
         lgb.early_stopping(stopping_rounds=50, verbose=True),
         lgb.log_evaluation(period=50),
     ]
 
     booster = lgb.train(
-        LGBM_PARAMS,
+        params_with_monotone,
         dtrain,
         num_boost_round=2500,
         valid_sets=[dtrain, dval],

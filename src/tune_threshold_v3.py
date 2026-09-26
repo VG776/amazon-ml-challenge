@@ -1,9 +1,10 @@
 """
-Phase 9 / v3: Global Macro F0.5 Threshold Calibration and Comprehensive Validation Audit.
+Phase 9 / v3 (feature/saatwik-2): Global Macro F0.5 Threshold Calibration and Validation Audit.
 
-Evaluates the retrained LightGBM model on the Phase 9 validation candidate set.
+Evaluates the retrained LightGBM model on the Phase 9+R validation candidate set.
 Uses a SINGLE GLOBAL THRESHOLD for all countries (open-set compliant).
 Optimizes singleton confidence gate G to protect singleton precision.
+Adds top-10 candidate cap per S1 and dominant-margin forced prediction.
 Conducts sub-segment audit (US vs India, singletons vs non-singletons, S2 vs S3).
 """
 
@@ -12,7 +13,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import lightgbm as lgb
 import numpy as np
@@ -38,9 +39,13 @@ TUNING_REPORT_FILE = OUTPUT_DIR / "phase9_threshold_tuning_report.json"
 ERROR_REPORT_FILE = OUTPUT_DIR / "phase9_error_report.json"
 ERROR_SAMPLES_FILE = OUTPUT_DIR / "phase9_error_samples.json"
 
-THRESHOLD_MIN = 0.30
-THRESHOLD_MAX = 0.90
-THRESHOLD_STEP = 0.02
+THRESHOLD_MIN = 0.55      # narrowed from 0.30: F0.5 curve peaks here
+THREADHOLD_MAX = 0.85     # narrowed from 0.90: high-precision zone limit
+THRESHOLD_MAX = 0.85      # alias (kept for compatibility)
+THRESHOLD_STEP = 0.01     # finer from 0.02: better calibration
+TOP_K_CAP = 10            # max predictions per S1 (aligns with training GT cardinality ~11)
+DOMINANT_MARGIN_GAP = 0.15   # if top-1 score exceeds next by >=0.15 (and P>=0.60), force predict top-1
+DOMINANT_MARGIN_MIN_P = 0.60 # minimum confidence for dominant margin
 
 SINGLETON_GATE_CANDIDATES = [0.0, 0.45, 0.48, 0.50, 0.52, 0.55, 0.58, 0.60]
 
@@ -73,29 +78,102 @@ def load_val_s1_metadata() -> pd.DataFrame:
     return matched_s1.to_pandas()
 
 
+class S1ScoredPool:
+    """Pre-indexed candidates per S1 entity for fast threshold sweeping.
+
+    Pre-sorts each S1's candidates descending by probability, caps at TOP_K_CAP (10),
+    and pre-computes dominant-margin match and max probability.
+    """
+    __slots__ = ("s1_ids", "top_cands", "top_scores", "dominant_cand", "max_scores")
+
+    def __init__(self, s1_ids, top_cands, top_scores, dominant_cand, max_scores):
+        self.s1_ids = s1_ids
+        self.top_cands = top_cands
+        self.top_scores = top_scores
+        self.dominant_cand = dominant_cand
+        self.max_scores = max_scores
+
+    @classmethod
+    def from_dataframe(
+        cls,
+        df: pd.DataFrame,
+        proba_col: str = "prob",
+        top_k: int = TOP_K_CAP,
+        min_p: float = DOMINANT_MARGIN_MIN_P,
+        margin_gap: float = DOMINANT_MARGIN_GAP,
+    ) -> "S1ScoredPool":
+        sorted_df = df.sort_values(["source1_entity_id", proba_col], ascending=[True, False])
+        raw_s1 = sorted_df["source1_entity_id"].values
+        raw_cand = sorted_df["target_entity_id"].values
+        raw_prob = sorted_df[proba_col].values
+
+        from collections import defaultdict
+        s1_cands_map = defaultdict(list)
+        s1_probs_map = defaultdict(list)
+
+        for sid, cid, p in zip(raw_s1, raw_cand, raw_prob):
+            s1_cands_map[sid].append(cid)
+            s1_probs_map[sid].append(float(p))
+
+        s1_ids = list(s1_cands_map.keys())
+        top_cands = []
+        top_scores = []
+        dominant_cand = []
+        max_scores = []
+
+        for sid in s1_ids:
+            cands = s1_cands_map[sid]
+            probs = s1_probs_map[sid]
+
+            max_p = probs[0]
+            max_scores.append(max_p)
+
+            # Cap to top_k
+            k_cands = cands[:top_k]
+            k_probs = probs[:top_k]
+            top_cands.append(k_cands)
+            top_scores.append(k_probs)
+
+            # Dominant margin: if top-1 is confident (>=0.60) and leads by >=margin_gap
+            if max_p >= min_p and (len(probs) == 1 or (max_p - probs[1]) >= margin_gap):
+                dominant_cand.append(cands[0])
+            else:
+                dominant_cand.append(None)
+
+        return cls(s1_ids, top_cands, top_scores, dominant_cand, max_scores)
+
+    def predict(self, threshold: float, singleton_gate: float = 0.0) -> Dict[str, Set[str]]:
+        preds: Dict[str, Set[str]] = {}
+        for sid, cands, scores, dom_c, max_p in zip(
+            self.s1_ids, self.top_cands, self.top_scores, self.dominant_cand, self.max_scores
+        ):
+            if singleton_gate > 0.0 and max_p < singleton_gate:
+                continue
+
+            matched = set()
+            for c, sc in zip(cands, scores):
+                if sc >= threshold:
+                    matched.add(c)
+            if dom_c is not None:
+                matched.add(dom_c)
+
+            if matched:
+                preds[sid] = matched
+        return preds
+
+
 def build_predictions_at_threshold(
     df: pd.DataFrame,
     proba_col: str,
     threshold: float,
     singleton_gate: float = 0.0,
+    pool: Optional[S1ScoredPool] = None,
 ) -> Dict[str, Set[str]]:
-    """Build predictions with a single threshold and optional singleton gate."""
-    above = df[df[proba_col] >= threshold]
-    preds: Dict[str, Set[str]] = {}
-    for row in above[["source1_entity_id", "target_entity_id"]].itertuples(index=False):
-        sid = row.source1_entity_id
-        tid = row.target_entity_id
-        if sid not in preds:
-            preds[sid] = set()
-        preds[sid].add(tid)
-
-    if singleton_gate > 0:
-        max_scores = df.groupby("source1_entity_id")[proba_col].max()
-        for sid, max_p in max_scores.items():
-            if max_p < singleton_gate and sid in preds:
-                del preds[sid]
-
-    return preds
+    """Build predictions with a single threshold, optional singleton gate, and top-K cap."""
+    if pool is not None:
+        return pool.predict(threshold, singleton_gate)
+    p = S1ScoredPool.from_dataframe(df, proba_col)
+    return p.predict(threshold, singleton_gate)
 
 
 def sweep_thresholds(
@@ -106,7 +184,11 @@ def sweep_thresholds(
     t_max: float = THRESHOLD_MAX,
     step: float = THRESHOLD_STEP,
     name: str = "Overall",
+    pool: Optional[S1ScoredPool] = None,
 ) -> Tuple[List[Dict], float, float]:
+    if pool is None:
+        pool = S1ScoredPool.from_dataframe(df, proba_col)
+
     thresholds = np.arange(t_min, t_max + 1e-9, step)
     results = []
     best_f05 = -1.0
@@ -118,7 +200,7 @@ def sweep_thresholds(
 
     for T in thresholds:
         T = round(float(T), 4)
-        preds = build_predictions_at_threshold(df, proba_col, T)
+        preds = pool.predict(T)
         metrics = evaluate_macro_f05(ground_truth, preds)
         metrics["threshold"] = T
         results.append(metrics)
@@ -140,18 +222,22 @@ def sweep_singleton_gate(
     proba_col: str,
     best_T: float,
     country_map: Dict[str, str],
+    pool: Optional[S1ScoredPool] = None,
 ) -> Tuple[float, float, Dict[str, float]]:
     """Sweep singleton confidence gate G at fixed threshold T*."""
     print(f"\n--- Singleton Gate Sweep at T*={best_T:.2f} ---")
     print(f"{'Gate':<8} {'Macro F0.5':<12} {'Singleton Acc':<15} {'Singletons Corrected':<20}")
     print("-" * 60)
 
+    if pool is None:
+        pool = S1ScoredPool.from_dataframe(df, proba_col)
+
     best_gate = 0.0
     best_gate_f05 = -1.0
     gate_results = {}
 
     for gate in SINGLETON_GATE_CANDIDATES:
-        preds = build_predictions_at_threshold(df, proba_col, best_T, singleton_gate=gate)
+        preds = pool.predict(best_T, singleton_gate=gate)
         metrics = evaluate_macro_f05(ground_truth, preds)
         gate_results[gate] = metrics["macro_f05"]
 
@@ -182,10 +268,18 @@ def main():
     # 2. Score with trained model
     print("\n[2/5] Scoring candidate pairs with retrained LightGBM model v3...")
     t0 = time.time()
-    booster = lgb.Booster(model_file=str(MODEL_TXT_FILE))
+    # Try pickle first (Windows-safe), fall back to txt
+    try:
+        import pickle as _pkl
+        with open(str(MODEL_TXT_FILE).replace(".txt", ".pkl"), "rb") as _pf:
+            booster = _pkl.load(_pf)
+        print(f"  Loaded model from .pkl in {time.time() - t0:.2f}s.")
+    except Exception:
+        booster = lgb.Booster(model_file=str(MODEL_TXT_FILE))
+        print(f"  Loaded model from .txt in {time.time() - t0:.2f}s.")
     X_val = val_pl.select(FEATURE_COLS).to_numpy().astype(np.float32)
     scores = booster.predict(X_val)
-    print(f"  Scoring completed in {time.time() - t0:.2f}s. Score range: [{scores.min():.4f}, {scores.max():.4f}]")
+    print(f"  Score range: [{scores.min():.4f}, {scores.max():.4f}]")
 
     val_df = pd.DataFrame({
         "source1_entity_id": val_pl["source1_entity_id"].to_numpy(),
@@ -205,23 +299,26 @@ def main():
     # Add country column for segment audits only (not for thresholding)
     val_df["country"] = val_df["source1_entity_id"].map(country_map)
 
+    # Pre-index candidate pool per S1 (applies top-10 cap and dominant margin: P>=0.60, gap>=0.15)
+    print("  Pre-indexing candidate pool (top-10 cap, dominant margin)...")
+    t_pool = time.time()
+    pool = S1ScoredPool.from_dataframe(val_df, "prob")
+    print(f"  Indexed {len(pool.s1_ids):,} S1 pools in {time.time() - t_pool:.2f}s.")
+
     # 4. Global threshold sweep
     print("\n[4/5] Executing Global Threshold Sweep...")
     global_results, best_T_global, best_f05_global = sweep_thresholds(
-        val_df, ground_truth, proba_col="prob", name="Global"
+        val_df, ground_truth, proba_col="prob", name="Global", pool=pool
     )
 
     # 5. Singleton gate sweep at global T*
     print("\n[5/5] Optimizing Singleton Confidence Gate...")
     best_gate, best_gate_f05, gate_results = sweep_singleton_gate(
-        val_df, ground_truth, "prob", best_T_global, country_map
+        val_df, ground_truth, "prob", best_T_global, country_map, pool=pool
     )
 
     # Final predictions with optimal T* and G*
-    if best_gate > 0:
-        final_preds = build_predictions_at_threshold(val_df, "prob", best_T_global, singleton_gate=best_gate)
-    else:
-        final_preds = build_predictions_at_threshold(val_df, "prob", best_T_global)
+    final_preds = pool.predict(best_T_global, singleton_gate=best_gate)
 
     final_metrics = evaluate_macro_f05(ground_truth, final_preds)
 

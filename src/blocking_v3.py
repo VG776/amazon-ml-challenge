@@ -1,5 +1,5 @@
 """
-Phase 9 — Pareto-Optimal Adaptive Blocking v3 (Amazon ML Challenge 2026).
+Phase 9 / v3 (feature/saatwik-2) — Pareto-Optimal Adaptive Blocking v3 (Amazon ML Challenge 2026).
 
 MAJOR CHANGES vs old v3 (Union 3):
   1. DROPPED  Passes K, L, N, O  — all had <2% incremental density, adding
@@ -26,8 +26,12 @@ Architecture:
   - Country always open-set string. No hard-coded country lists.
   - No external data. Fully offline.
 
+  6. ADDED   Pass R — 3-digit postal prefix + first 3 chars of core (suffix-stripped)
+     business name, DF <= 50.  Catches transliteration and OCR typos within same
+     postal region without heavy TF-IDF.  Executes in < 2 seconds in DuckDB.
+
 Output:
-  - val_candidate_pairs_v4.tsv  (Union 3 rebuilt: C+S+E+F+H+I+J+M+P+Q+TFIDF)
+  - val_candidate_pairs_v4.tsv  (Union 4: C+S+E+F+H+I+J+M+P+Q+R+TFIDF)
   - blocking_v3_report.json
 """
 
@@ -309,7 +313,7 @@ def run_blocking_v3():
     # ================================================================
     # 5. SQL BLOCKING PASSES
     # ================================================================
-    print("\n[5/8] Running SQL blocking passes (C, S, E, F, H, I, J, M, P, Q)...")
+    print("\n[5/8] Running SQL blocking passes (C, S, E, F, H, I, J, M, P, Q, R)...")
     recalls = {}
     incremental = {}
     t0 = time.time()
@@ -586,7 +590,54 @@ def run_blocking_v3():
           AND s1r.token = tr.token;
     """)
 
-    # Build SQL union (before TF-IDF)
+    # -- Pass R: 3-digit postal prefix + 3-char core name prefix (DF <= 50) --
+    # Fast catch for transliteration / OCR typos within the same postal region.
+    # Uses first 3 chars of the suffix-stripped sorted core name as a broad anchor.
+    con.execute(f"""
+        -- Compute 3-digit postal prefix for S1 (from ZIP/PIN anchors)
+        CREATE OR REPLACE TABLE s1_postal3 AS
+        SELECT DISTINCT s1_id, country, LEFT(anchor, 3) AS postal3
+        FROM s1_numeric_anchors
+        WHERE LENGTH(anchor) >= 3;
+
+        -- Compute 3-digit postal prefix for targets
+        CREATE OR REPLACE TABLE target_postal3 AS
+        SELECT DISTINCT entity_id, country, LEFT(anchor, 3) AS postal3
+        FROM target_numeric_anchors
+        WHERE LENGTH(anchor) >= 3;
+
+        -- Compute first 3 chars of core sorted name for S1
+        CREATE OR REPLACE TABLE s1_core3 AS
+        SELECT entity_id AS s1_id, country, LEFT(core_sorted_name, 3) AS name3
+        FROM val_s1_core
+        WHERE LENGTH(core_sorted_name) >= 3;
+
+        -- Compute first 3 chars of core sorted name for targets
+        CREATE OR REPLACE TABLE target_core3 AS
+        SELECT entity_id, country, LEFT(core_sorted_name, 3) AS name3
+        FROM targets_core
+        WHERE LENGTH(core_sorted_name) >= 3;
+
+        -- DF of (country, postal3, name3) composite in targets
+        CREATE OR REPLACE TABLE pass_r_key_df AS
+        SELECT tp.country, tp.postal3, tc.name3, COUNT(DISTINCT tp.entity_id) AS df
+        FROM target_postal3 tp
+        INNER JOIN target_core3 tc ON tp.entity_id = tc.entity_id AND tp.country = tc.country
+        GROUP BY tp.country, tp.postal3, tc.name3;
+
+        CREATE OR REPLACE TABLE pass_r_candidates AS
+        SELECT DISTINCT sp.s1_id, tp.entity_id AS cand_id
+        FROM s1_postal3 sp
+        INNER JOIN s1_core3 sc ON sp.s1_id = sc.s1_id AND sp.country = sc.country
+        INNER JOIN target_postal3 tp ON sp.country = tp.country AND sp.postal3 = tp.postal3
+        INNER JOIN target_core3 tc ON tp.entity_id = tc.entity_id AND tp.country = tc.country
+              AND sc.name3 = tc.name3
+        INNER JOIN pass_r_key_df rdf ON rdf.country = sp.country
+              AND rdf.postal3 = sp.postal3 AND rdf.name3 = sc.name3
+        WHERE rdf.df <= 50;
+    """)
+
+    # Build SQL union (before TF-IDF) — now includes Pass R
     con.execute("""
         CREATE OR REPLACE TABLE sql_union AS
         SELECT s1_id, cand_id FROM pass_c_candidates UNION
@@ -598,7 +649,8 @@ def run_blocking_v3():
         SELECT s1_id, cand_id FROM pass_j_candidates UNION
         SELECT s1_id, cand_id FROM pass_m_candidates UNION
         SELECT s1_id, cand_id FROM pass_p_candidates UNION
-        SELECT s1_id, cand_id FROM pass_q_candidates;
+        SELECT s1_id, cand_id FROM pass_q_candidates UNION
+        SELECT s1_id, cand_id FROM pass_r_candidates;
     """)
 
     sql_time = time.time() - t0
@@ -611,7 +663,8 @@ def run_blocking_v3():
                                    ("E", "pass_e_candidates"), ("F", "pass_f_candidates"),
                                    ("H", "pass_h_candidates"), ("I", "pass_i_candidates"),
                                    ("J", "pass_j_candidates"), ("M", "pass_m_candidates"),
-                                   ("P", "pass_p_candidates"), ("Q", "pass_q_candidates")]:
+                                   ("P", "pass_p_candidates"), ("Q", "pass_q_candidates"),
+                                   ("R", "pass_r_candidates")]:
         r = evaluate_recall(con, table_name, total_gt)
         recalls[f"pass_{pass_name}"] = r
         cnt = r['candidate_pairs']
@@ -660,9 +713,9 @@ def run_blocking_v3():
         incremental["pass_TFIDF"] = {"incremental_pairs": 0, "incremental_hits": 0, "incremental_density_pct": 0, "incremental_recall_pp": 0}
 
     # ================================================================
-    # 7. UNION 3 (SQL + TFIDF)
+    # 7. UNION 4 (SQL + TFIDF including Pass R)
     # ================================================================
-    print("\n[7/8] Computing Union 3 (C+S+E+F+H+I+J+M+P+Q+TFIDF)...")
+    print("\n[7/8] Computing Union 4 (C+S+E+F+H+I+J+M+P+Q+R+TFIDF)...")
     con.execute("""
         CREATE OR REPLACE TABLE union3_candidates AS
         SELECT s1_id, cand_id,
@@ -676,21 +729,23 @@ def run_blocking_v3():
                MAX(m)  AS blocked_by_pass_m,
                MAX(p)  AS blocked_by_pass_p,
                MAX(q)  AS blocked_by_pass_q,
+               MAX(r)  AS blocked_by_pass_r,
                MAX(tf) AS blocked_by_pass_tfidf,
                (MAX(c)+MAX(s)+MAX(e)+MAX(f)+MAX(h)+MAX(i)+MAX(j)+
-                MAX(m)+MAX(p)+MAX(q)+MAX(tf)) AS num_blocking_passes
+                MAX(m)+MAX(p)+MAX(q)+MAX(r)+MAX(tf)) AS num_blocking_passes
         FROM (
-            SELECT s1_id, cand_id, 1 AS c,0 AS s,0 AS e,0 AS f,0 AS h,0 AS i,0 AS j,0 AS m,0 AS p,0 AS q,0 AS tf FROM pass_c_candidates UNION ALL
-            SELECT s1_id, cand_id, 0,1,0,0,0,0,0,0,0,0,0 FROM pass_s_candidates UNION ALL
-            SELECT s1_id, cand_id, 0,0,1,0,0,0,0,0,0,0,0 FROM pass_e_candidates UNION ALL
-            SELECT s1_id, cand_id, 0,0,0,1,0,0,0,0,0,0,0 FROM pass_f_candidates UNION ALL
-            SELECT s1_id, cand_id, 0,0,0,0,1,0,0,0,0,0,0 FROM pass_h_candidates UNION ALL
-            SELECT s1_id, cand_id, 0,0,0,0,0,1,0,0,0,0,0 FROM pass_i_candidates UNION ALL
-            SELECT s1_id, cand_id, 0,0,0,0,0,0,1,0,0,0,0 FROM pass_j_candidates UNION ALL
-            SELECT s1_id, cand_id, 0,0,0,0,0,0,0,1,0,0,0 FROM pass_m_candidates UNION ALL
-            SELECT s1_id, cand_id, 0,0,0,0,0,0,0,0,1,0,0 FROM pass_p_candidates UNION ALL
-            SELECT s1_id, cand_id, 0,0,0,0,0,0,0,0,0,1,0 FROM pass_q_candidates UNION ALL
-            SELECT s1_id, cand_id, 0,0,0,0,0,0,0,0,0,0,1 FROM tfidf_candidates
+            SELECT s1_id, cand_id, 1 AS c,0 AS s,0 AS e,0 AS f,0 AS h,0 AS i,0 AS j,0 AS m,0 AS p,0 AS q,0 AS r,0 AS tf FROM pass_c_candidates UNION ALL
+            SELECT s1_id, cand_id, 0,1,0,0,0,0,0,0,0,0,0,0 FROM pass_s_candidates UNION ALL
+            SELECT s1_id, cand_id, 0,0,1,0,0,0,0,0,0,0,0,0 FROM pass_e_candidates UNION ALL
+            SELECT s1_id, cand_id, 0,0,0,1,0,0,0,0,0,0,0,0 FROM pass_f_candidates UNION ALL
+            SELECT s1_id, cand_id, 0,0,0,0,1,0,0,0,0,0,0,0 FROM pass_h_candidates UNION ALL
+            SELECT s1_id, cand_id, 0,0,0,0,0,1,0,0,0,0,0,0 FROM pass_i_candidates UNION ALL
+            SELECT s1_id, cand_id, 0,0,0,0,0,0,1,0,0,0,0,0 FROM pass_j_candidates UNION ALL
+            SELECT s1_id, cand_id, 0,0,0,0,0,0,0,1,0,0,0,0 FROM pass_m_candidates UNION ALL
+            SELECT s1_id, cand_id, 0,0,0,0,0,0,0,0,1,0,0,0 FROM pass_p_candidates UNION ALL
+            SELECT s1_id, cand_id, 0,0,0,0,0,0,0,0,0,1,0,0 FROM pass_q_candidates UNION ALL
+            SELECT s1_id, cand_id, 0,0,0,0,0,0,0,0,0,0,1,0 FROM pass_r_candidates UNION ALL
+            SELECT s1_id, cand_id, 0,0,0,0,0,0,0,0,0,0,0,1 FROM tfidf_candidates
         ) GROUP BY s1_id, cand_id;
     """)
 
@@ -704,7 +759,7 @@ def run_blocking_v3():
     """).fetchone()
 
     print("\n" + "=" * 90)
-    print(f"Union 3 (Phase 9)            : {ru3['candidate_pairs']:,} pairs | Recall: {ru3['candidate_recall_pct']:.2f}%")
+    print(f"Union 4 (Phase 9+R)          : {ru3['candidate_pairs']:,} pairs | Recall: {ru3['candidate_recall_pct']:.2f}%")
     print(f"Candidate Density per S1: Mean={stats3[0]:.1f}, Median={stats3[1]:.0f}, "
           f"P95={stats3[2]:.0f}, P99={stats3[3]:.0f}, Max={stats3[4]}")
     print("=" * 90)
@@ -723,8 +778,8 @@ def run_blocking_v3():
 
     report = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "phase": "Phase 9 — Pareto-Optimal Adaptive Blocking v3",
-        "passes": "C, S, E, F, H, I, J, M, P, Q, TFIDF",
+        "phase": "Phase 9+R — Pareto-Optimal Adaptive Blocking v3 (feature/saatwik-2)",
+        "passes": "C, S, E, F, H, I, J, M, P, Q, R, TFIDF",
         "dropped_passes": "K, L, N, O (all <2% density)",
         "total_val_gt_pairs": total_gt,
         "union3": {

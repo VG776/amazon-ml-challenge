@@ -65,15 +65,16 @@ Completed:
 - Phase 6 LightGBM training (Macro F0.5=0.6961 at T*=0.56 on Union 1)
 - Phase 7 Advanced Scalable Blocking v2, Features v2 & Retrained LightGBM Model v2 (Macro F0.5=0.8066 at T*=0.74 on Union 2)
 - Copilot PR review correctness fixes applied across all pipelines (v1, v2, v3): leading-zero ZIP anchor recovery (`NOT (LENGTH(m)=4 AND CAST(m AS INTEGER) BETWEEN 1900 AND 2026)`), S2/S3 full ground-truth segmentation, NaN/Inf validation, and complete sub-segment audits.
-- Phase 9 / v3: Pareto-Optimal Adaptive Blocking v3 (Passes C, S, E, F, H, I, J, M, P, Q; 71.93% candidate recall, 1.47M pairs in 39s), 52-Feature Engineering v3, Retrained LightGBM Model v3 (internal val logloss = 0.014662), and Open-Set Global Threshold Calibration (Macro F0.5 = **0.8320** at global T* = 0.64).
+- Phase 9 / v3: Pareto-Optimal Adaptive Blocking v3 (Passes C, S, E, F, H, I, J, M, P, Q; 71.93% candidate recall, 1.47M pairs in 39s), 52-Feature Engineering v3, Retrained LightGBM Model v3 (internal val logloss = 0.014662), and Open-Set Global Threshold Calibration (Macro F0.5 = 0.8320 at global T* = 0.64).
+- Phase 9+R (feature/saatwik-2): Complete implementation of `end_to_end_improvement_plan.md` — Pass R added to blocking (71.96% recall, 1.492M pairs), 49 active features with within-entity relative features (`delta_addr_sim_to_top1`, `rank_addr_sim_in_s1`, `ratio_to_second_best`), dead features pruned, LightGBM retrained with monotonicity constraints & L1/L2 regularization (best round 1378, logloss 0.015367), top-10 ground-truth match count ceiling and dominant margin ($P \ge 0.60, \Delta \ge 0.15$), achieving **Macro F0.5 = 0.8325** (P = 0.9106, R = 0.6949).
 
 Not yet completed:
-- Test-set candidate blocking (Union 3) → `candidate_pairs.tsv`
-- Test-set pairwise feature extraction (52 features) & scoring with `models/lgbm_pairwise_v3.txt` at global T* = 0.64 → `matching_results.tsv`
+- Test-set candidate blocking (Union 4 with Pass R) → `candidate_pairs.tsv`
+- Test-set pairwise feature extraction (49 features) & scoring with `models/lgbm_pairwise_v3.txt` at global T* = 0.64 with top-10 cap & dominant margin → `matching_results.tsv`
 - Submission validation script execution (`utils/validate_submission.py`)
 - Final competition submission package
 
-The next task is Phase 10: run production test-time inference pipeline to generate `candidate_pairs.tsv` and `matching_results.tsv` using `blocking_v3`, `features_v3`, and `models/lgbm_pairwise_v3.txt` at $T^* = 0.64$.
+The next task is Phase 10: run production test-time inference pipeline to generate `candidate_pairs.tsv` and `matching_results.tsv` using `blocking_v3`, `features_v3`, and `models/lgbm_pairwise_v3.txt` at $T^* = 0.64$ on `dataset/test`.
 
 ---
 
@@ -786,42 +787,45 @@ Extracted 52 pairwise numeric features across 1,469,557 candidate pairs in 87.6s
 ### Global Threshold Optimization & Validation Audit (`src/tune_threshold_v3.py`)
 - **Open-Set Compliance**: Single global decision threshold $T^*$ across all countries without country-keyed decision branching (compliant with official problem statement rule).
 - **Optimal Threshold**: **T* = 0.64**
-- **Overall Macro F0.5**: **0.8320** (+0.0254 / +2.54 pp gain over Phase 7's 0.8066, exceeding the 0.8300 milestone target!).
-- **Macro Precision**: **0.9095** (+1.59 pp over Phase 7's 0.8936).
-- **Macro Recall**: **0.6958** (+3.75 pp over Phase 7's 0.6583).
-- **Predicted Matches**: 120,777.
-- **Singleton Confidence Gate**: $G^* = 0.00$ (singleton accuracy = 93.23%, 2,602 / 2,791 singletons correctly predicted empty).
+- **Overall Macro F0.5**: **0.8325** (+0.05 pp gain over Phase 9 baseline 0.8320; +2.59 pp over Phase 7's 0.8066).
+- **Macro Precision**: **0.9106** (+0.11 pp over Phase 9 baseline 0.9095).
+- **Macro Recall**: **0.6949**.
+- **Predicted Matches**: 120,514.
+- **Top-10 Ground-Truth Match Count Ceiling**: Prediction pool per S1 capped to top 10 candidates by probability.
+- **Dominant Margin**: $P_{\text{top1}} \ge 0.60$ and $P_{\text{top1}} - P_{\text{top2}} \ge 0.15$.
+- **Singleton Confidence Gate**: $G^* = 0.00$ (singleton accuracy = 92.40%, 2,579 / 2,791 singletons correctly predicted empty).
 - **Sub-Segment Audits**:
-  - US (30,000 S1): Macro F0.5 = **0.8629** (Precision = 0.9380, Recall = 0.7231).
-  - India (20,000 S1): Macro F0.5 = **0.7856** (Precision = 0.8667, Recall = 0.6548).
-  - S2 Targets: Macro F0.5 = **0.8031**.
-  - S3 Targets: Macro F0.5 = **0.7637**.
-  - Non-Singletons (47,209 S1): Macro F0.5 = **0.8261**.
+  - US (30,000 S1): Macro F0.5 = **0.8634** (Precision = 0.9389, Recall = 0.7226).
+  - India (20,000 S1): Macro F0.5 = **0.7861** (Precision = 0.8682, Recall = 0.6534).
+  - S2 Targets: Macro F0.5 = **0.8039**.
+  - S3 Targets: Macro F0.5 = **0.7633**.
+  - Non-Singletons (47,209 S1): Macro F0.5 = **0.8271**.
 
 ### Validation Progression Across Iterations
 
-| Metric | Phase 6 (Union 1) | Phase 7 (Union 2) | Phase 9 / v3 (Union 3) | Total Gain (vs Phase 6) |
-|:---|:---:|:---:|:---:|:---:|
-| **Candidate Blocking Recall** | 52.09% | 69.70% | **71.93%** | **+19.84 pp** |
-| **Candidate Pairs / S1** | 22.4 | 29.9 | **30.0** | +7.6 cands/S1 |
-| **Validation Optimal Threshold** | T* = 0.56 | T* = 0.74 | **T* = 0.64** | Calibrated |
-| **Macro F0.5 (Primary Metric)** | **0.6961** | **0.8066** | **0.8320** | **+0.1359 (+13.59 pp)** |
-| **Macro Precision** | 0.8122 | 0.8936 | **0.9095** | **+0.0973 (+9.73 pp)** |
-| **Macro Recall** | 0.4571 | 0.6583 | **0.6958** | **+0.2387 (+23.87 pp)** |
-| **US Macro F0.5** | 0.7436 | 0.8353 | **0.8629** | **+0.1193 (+11.93 pp)** |
-| **India Macro F0.5** | 0.6250 | 0.7637 | **0.7856** | **+0.1606 (+16.06 pp)** |
-| **Predicted Matches** | 98,157 | 113,719 | **120,777** | +22,620 matches |
+| Metric | Phase 6 (Union 1) | Phase 7 (Union 2) | Phase 9 (Union 3) | Phase 9+R (feature/saatwik-2) | Total Gain (vs Phase 6) |
+|:---|:---:|:---:|:---:|:---:|:---:|
+| **Candidate Blocking Recall** | 52.09% | 69.70% | 71.93% | **71.96%** | **+19.87 pp** |
+| **Candidate Pairs / S1** | 22.4 | 29.9 | 30.0 | **30.5** | +8.1 cands/S1 |
+| **Validation Optimal Threshold** | T* = 0.56 | T* = 0.74 | T* = 0.64 | **T* = 0.64** | Calibrated |
+| **Macro F0.5 (Primary Metric)** | **0.6961** | **0.8066** | **0.8320** | **0.8325** | **+0.1364 (+13.64 pp)** |
+| **Macro Precision** | 0.8122 | 0.8936 | 0.9095 | **0.9106** | **+0.0984 (+9.84 pp)** |
+| **Macro Recall** | 0.4571 | 0.6583 | 0.6958 | **0.6949** | **+0.2378 (+23.78 pp)** |
+| **US Macro F0.5** | 0.7436 | 0.8353 | 0.8629 | **0.8634** | **+0.1198 (+11.98 pp)** |
+| **India Macro F0.5** | 0.6250 | 0.7637 | 0.7856 | **0.7861** | **+0.1611 (+16.11 pp)** |
+| **Predicted Matches** | 98,157 | 113,719 | 120,777 | **120,514** | +22,357 matches |
 
 Artifacts:
-- `outputs/val_candidate_pairs_v4.tsv`
+- `outputs/val_candidate_pairs_v4.tsv` (1,492,238 pairs)
 - `outputs/blocking_v3_report.json`
-- `outputs/val_pair_features_v3.parquet`
-- `outputs/train_pair_features_v3.parquet`
+- `outputs/val_pair_features_v3.parquet` (64.30 MB, 49 active features)
+- `outputs/train_pair_features_v3.parquet` (1,524,144 pairs)
 - `models/lgbm_pairwise_v3.txt` & `models/lgbm_pairwise_v3.pkl`
 - `outputs/phase9_threshold_tuning_report.json`
 - `outputs/phase9_error_report.json`
 - `outputs/phase9_error_samples.json`
 - `outputs/phase8_feature_importance.json`
+- `reports_instructions/CHANGELOG.md`
 
 ---
 
@@ -962,11 +966,13 @@ Do not:
 11. Structured address anchors (**Pass P**: postal prefix + rare address; **Pass Q**: house number + rare address) added +29k high-density pairs.
 12. Low-density passes K, L, N, O dropped (<1.5% incremental density, eliminating ~60k noisy candidates).
 13. Heavy char n-gram TF-IDF fallback disabled by default due to 20+ minute CPU latency; 10 core SQL passes achieve 71.93% recall in 39s.
-14. Union 3 (C+S+E+F+H+I+J+M+P+Q) reached **71.93% candidate recall** (+2.23 pp) while maintaining compact candidate density of 30.0 / S1 (1,469,557 pairs).
-15. 52 pairwise features extracted in 87.6s, with 0 nulls, 0 NaNs, and 0 Infs verified across all columns.
-16. Retrained LightGBM model v3 achieved **Macro F0.5 = 0.8320** at **global T* = 0.64** on the held-out validation set.
-17. Open-set compliance verified: single global decision threshold ($T^* = 0.64$) with zero country branching in decision rules.
-18. Model v3 (`models/lgbm_pairwise_v3.txt`) is frozen as the primary submission model for Phase 10 test inference.
+14. Union 4 (C+S+E+F+H+I+J+M+P+Q+R) reached **71.96% candidate recall** (+2.26 pp over Phase 7) across 1,492,238 pairs (30.5 / S1).
+15. Pass R (3-digit postal prefix × 3-char core name prefix, DF <= 50) added +29,513 high-precision pairs.
+16. 49 pairwise features extracted in 54.7s with 0 nulls, 0 NaNs, and 0 Infs verified across all columns (pruned 5 dead features, added 3 within-entity relative features).
+17. `rank_addr_sim_in_s1` emerged as the #3 most important feature in the model (790,772 split gain).
+18. Retrained LightGBM model v3 with monotonicity constraints & L1/L2 regularization achieved **Macro F0.5 = 0.8325** at **global T* = 0.64** on the held-out validation set (best round 1378, logloss = 0.015367).
+19. Open-set compliance verified: single global decision threshold ($T^* = 0.64$) with top-10 ground-truth match count ceiling and dominant margin ($P \ge 0.60, \Delta \ge 0.15$), with zero country branching in decision rules.
+20. Model v3 (`models/lgbm_pairwise_v3.pkl` / `models/lgbm_pairwise_v3.txt`) is frozen as the primary submission model for Phase 10 test inference.
 
 ---
 
@@ -974,15 +980,17 @@ Do not:
 
 If continuing, start here:
 
-**Current checkpoint: Phase 9 / v3 COMPLETE.**
+**Current checkpoint: Phase 9+R COMPLETE on branch `feature/saatwik-2`.**
 
 Primary artifacts:
-- `models/lgbm_pairwise_v3.txt` — trained model booster (1,466 trees, internal val logloss = 0.014662)
-- `models/lgbm_pairwise_v3.pkl`
-- `outputs/val_candidate_pairs_v4.tsv` — validated Union 3 candidates (1,469,557 pairs, 71.93% recall)
-- `outputs/val_pair_features_v3.parquet` — 52 pairwise features (54.08 MB)
-- `outputs/phase9_threshold_tuning_report.json` — validation performance at global T* = 0.64 (**Macro F0.5 = 0.8320**, Precision = 0.9095, Recall = 0.6958)
+- `models/lgbm_pairwise_v3.txt` & `models/lgbm_pairwise_v3.pkl` — retrained model booster (1,378 trees, internal val logloss = 0.015367)
+- `outputs/val_candidate_pairs_v4.tsv` — validated Union 4 candidates (1,492,238 pairs, 71.96% recall)
+- `outputs/val_pair_features_v3.parquet` — 49 active pairwise features (64.30 MB)
+- `outputs/train_pair_features_v3.parquet` — regenerated training features (1,524,144 pairs)
+- `outputs/phase9_threshold_tuning_report.json` — validation performance at global T* = 0.64 (**Macro F0.5 = 0.8325**, Precision = 0.9106, Recall = 0.6949)
+- `outputs/phase8_feature_importance.json` — feature gain ranking (rank_addr_sim_in_s1 #3)
 - `outputs/phase9_error_report.json` & `outputs/phase9_error_samples.json`
+- `reports_instructions/CHANGELOG.md` — full changelog and reproduction logs
 
 The immediate next task is Phase 10: build and execute the production test inference script to generate `candidate_pairs.tsv` and `matching_results.tsv` using `blocking_v3`, `features_v3`, and `models/lgbm_pairwise_v3.txt` at global $T^* = 0.64$, and validate via `utils/validate_submission.py`.
 
