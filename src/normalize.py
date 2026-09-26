@@ -27,6 +27,30 @@ import unicodedata
 import re
 from typing import Optional
 
+try:
+    import unidecode
+    HAS_UNIDECODE = True
+except ImportError:
+    HAS_UNIDECODE = False
+
+
+def transliterate_text(text: Optional[str]) -> str:
+    """Transliterate non-ASCII scripts (Indic, European, etc.) to Latin ASCII."""
+    if not text:
+        return ""
+    if HAS_UNIDECODE:
+        return unidecode.unidecode(text)
+    return text
+
+
+def register_duckdb_unidecode(con) -> None:
+    """Register Python unidecode as a native DuckDB scalar UDF."""
+    if HAS_UNIDECODE:
+        def unidecode_udf(text):
+            return unidecode.unidecode(text) if text else ""
+        con.create_function("unidecode_udf", unidecode_udf, return_type="VARCHAR")
+
+
 # Characters to treat as punctuation in Python
 PUNCT_CHARS = set(string.punctuation + "—–«»“”‘’•·…#@$%^*~_+=\\/|`'\"")
 PUNCT_TRANSLATE = str.maketrans({c: " " for c in PUNCT_CHARS})
@@ -324,4 +348,103 @@ def duckdb_numeric_anchor_expr(col: str) -> str:
         f"  LIMIT 3"
         f"), '')"
     )
+
+
+# ---------------------------------------------------------------------------
+# V4 NORMALIZATION (UPSTREAM TRANSLITERATION + UNIGRAM LEGAL SUFFIXES + SAFE STOPWORDS)
+# ---------------------------------------------------------------------------
+
+NAME_STOPWORDS_SAFE_SET = {'the', 'and', 'of'}
+
+
+def strip_name_stopwords_safe(name: Optional[str]) -> str:
+    """Safe bounded stopword stripping: strip 'the', 'and', 'of' only if remaining tokens >= 2."""
+    if not name:
+        return ""
+    tokens = name.split()
+    filtered = [t for t in tokens if t.lower() not in NAME_STOPWORDS_SAFE_SET]
+    if len(filtered) >= 2:
+        return " ".join(filtered)
+    return name
+
+
+def duckdb_clean_name_v4(col: str) -> str:
+    """
+    In-engine DuckDB SQL expression for V4 business name normalization:
+    - Upstream transliteration via unidecode_udf on non-ASCII characters
+    - Domain extension regex splitting (.com, .org, .in, etc. -> 'domain')
+    - Unicode accent stripping and punctuation removal
+    - Multi-word legal forms: private limited -> pvt ltd, public limited -> pub ltd
+    - Dotted initials: p c -> pc, l l c -> llc, etc.
+    - Isolated unigrams: private -> pvt, public -> pub, limited -> ltd,
+      corporation -> corp, incorporated -> inc, company -> co
+    - French corporate forms: sarl, sas, sci, sa, eurl
+    - Safe stopword stripping: removes 'the', 'and', 'of' only if >= 2 tokens remain
+    """
+    translit = f"CASE WHEN REGEXP_MATCHES(COALESCE({col}, ''), '[^\\x00-\\x7F]') THEN unidecode_udf({col}) ELSE COALESCE({col}, '') END"
+    domain_split = f"REGEXP_REPLACE({translit}, '([a-zA-Z0-9]+)\\.(com|net|org|in|co|io|biz|info|gov|edu|us|uk|au)\\b', '\\1', 'g')"
+    base = f"TRIM(REGEXP_REPLACE(REGEXP_REPLACE(STRIP_ACCENTS(LOWER({domain_split})), '[[:punct:]]', ' ', 'g'), '\\s+', ' ', 'g'))"
+    s1 = f"REGEXP_REPLACE({base}, '\\bprivate limited\\b', 'pvt ltd', 'g')"
+    s2 = f"REGEXP_REPLACE({s1}, '\\b(pvt limited|private ltd)\\b', 'pvt ltd', 'g')"
+    s3 = f"REGEXP_REPLACE({s2}, '\\bpublic limited\\b', 'pub ltd', 'g')"
+    s4 = f"REGEXP_REPLACE({s3}, '\\bp c\\b', 'pc', 'g')"
+    s5 = f"REGEXP_REPLACE({s4}, '\\bl l c\\b', 'llc', 'g')"
+    s6 = f"REGEXP_REPLACE({s5}, '\\bp l l c\\b', 'pllc', 'g')"
+    s7 = f"REGEXP_REPLACE({s6}, '\\bl l p\\b', 'llp', 'g')"
+    s8 = f"REGEXP_REPLACE({s7}, '\\bl p\\b', 'lp', 'g')"
+    # Standardize transliterated Indic corporate unigrams and abbreviations across all 9 Indic scripts:
+    # Devanagari, Gujarati, Bengali, Gurmukhi, Kannada, Telugu, Tamil, Malayalam, Odia
+    s8a = f"REGEXP_REPLACE({s8}, '\\b(elelpii|elelpi|el el pii)\\b', 'llp', 'g')"
+    s8b = f"REGEXP_REPLACE({s8a}, '\\b(praa li|praah lih|prai li|pi litt|praa lii)\\b', 'pvt ltd', 'g')"
+    s9 = f"REGEXP_REPLACE({s8b}, '\\b(praaivett|praaibhett|praiveett|praaiiveett|piraiveett|praivrrrr|praivet|private)\\b', 'pvt', 'g')"
+    s10 = f"REGEXP_REPLACE({s9}, '\\bpublic\\b', 'pub', 'g')"
+    s11 = f"REGEXP_REPLACE({s10}, '\\b(limittedd|limitteedd|limittett|limirrrrdd|limited)\\b', 'ltd', 'g')"
+    s12 = f"REGEXP_REPLACE({s11}, '\\bcorporation\\b', 'corp', 'g')"
+    s13 = f"REGEXP_REPLACE({s12}, '\\bincorporated\\b', 'inc', 'g')"
+    s14 = f"REGEXP_REPLACE({s13}, '\\b(knpnii|kompaani|knpni|knpenii|kmpennni|kmpni|kmpaanii|company)\\b', 'co', 'g')"
+    s15 = f"REGEXP_REPLACE({s14}, '\\bsociete a responsabilite limitee\\b', 'sarl', 'g')"
+    s16 = f"REGEXP_REPLACE({s15}, '\\bsociete par actions simplifiee\\b', 'sas', 'g')"
+    s17 = f"REGEXP_REPLACE({s16}, '\\bsociete civile immobiliere\\b', 'sci', 'g')"
+    s18 = f"REGEXP_REPLACE({s17}, '\\bsociete anonyme\\b', 'sa', 'g')"
+    s19 = f"REGEXP_REPLACE({s18}, '\\bentreprise unipersonnelle a responsabilite limitee\\b', 'eurl', 'g')"
+    cleaned = f"TRIM(REGEXP_REPLACE({s19}, '\\s+', ' ', 'g'))"
+    return f"""(CASE 
+        WHEN ARRAY_LENGTH(LIST_FILTER(STRING_SPLIT({cleaned}, ' '), x -> x NOT IN ('the', 'and', 'of'))) >= 2
+        THEN ARRAY_TO_STRING(LIST_FILTER(STRING_SPLIT({cleaned}, ' '), x -> x NOT IN ('the', 'and', 'of')), ' ')
+        ELSE {cleaned}
+    END)"""
+
+
+def duckdb_clean_addr_v4(col: str) -> str:
+    """
+    In-engine DuckDB SQL expression for V4 address normalization:
+    - Upstream transliteration via unidecode_udf on non-ASCII characters
+    - Comprehensive street/unit/building abbreviation standardization (USPS / Universal)
+    """
+    translit = f"CASE WHEN REGEXP_MATCHES(COALESCE({col}, ''), '[^\\x00-\\x7F]') THEN unidecode_udf({col}) ELSE COALESCE({col}, '') END"
+    base = f"TRIM(REGEXP_REPLACE(REGEXP_REPLACE(STRIP_ACCENTS(LOWER({translit})), '[[:punct:]]', ' ', 'g'), '\\s+', ' ', 'g'))"
+    s1 = f"REGEXP_REPLACE({base}, '\\bavenue\\b', 'ave', 'g')"
+    s2 = f"REGEXP_REPLACE({s1}, '\\bstreet\\b', 'st', 'g')"
+    s3 = f"REGEXP_REPLACE({s2}, '\\broad\\b', 'rd', 'g')"
+    s4 = f"REGEXP_REPLACE({s3}, '\\bboulevard\\b', 'blvd', 'g')"
+    s5 = f"REGEXP_REPLACE({s4}, '\\bdrive\\b', 'dr', 'g')"
+    s6 = f"REGEXP_REPLACE({s5}, '\\blane\\b', 'ln', 'g')"
+    s7 = f"REGEXP_REPLACE({s6}, '\\bcourt\\b', 'ct', 'g')"
+    s8 = f"REGEXP_REPLACE({s7}, '\\bcircle\\b', 'cir', 'g')"
+    s9 = f"REGEXP_REPLACE({s8}, '\\bparkway\\b', 'pkwy', 'g')"
+    s10 = f"REGEXP_REPLACE({s9}, '\\bhighway\\b', 'hwy', 'g')"
+    s11 = f"REGEXP_REPLACE({s10}, '\\bplace\\b', 'pl', 'g')"
+    s12 = f"REGEXP_REPLACE({s11}, '\\bsuite\\b', 'ste', 'g')"
+    s13 = f"REGEXP_REPLACE({s12}, '\\bapartment\\b', 'apt', 'g')"
+    s14 = f"REGEXP_REPLACE({s13}, '\\bbuilding\\b', 'bldg', 'g')"
+    s15 = f"REGEXP_REPLACE({s14}, '\\bfloor\\b', 'fl', 'g')"
+    s16 = f"REGEXP_REPLACE({s15}, '\\bsquare\\b', 'sq', 'g')"
+    s17 = f"REGEXP_REPLACE({s16}, '\\bterrace\\b', 'ter', 'g')"
+    return f"TRIM(REGEXP_REPLACE({s17}, '\\s+', ' ', 'g'))"
+
+
+def duckdb_core_nospace_expr(col: str) -> str:
+    """Returns space-stripped core name for website and merged-token matching."""
+    return f"REPLACE(COALESCE({col}, ''), ' ', '')"
+
 
