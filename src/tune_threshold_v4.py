@@ -239,21 +239,36 @@ def sweep_thresholds(
     return results, best_T, best_f05
 
 
-def run_threshold_tuning_v4(model_path: Path = MODEL_TXT_FILE, val_parquet: Path = VAL_FEATURES_FILE) -> Dict[str, Any]:
+def run_threshold_tuning_v4(
+    model_path: Optional[Path] = None,
+    val_parquet: Path = VAL_FEATURES_FILE,
+    out_threshold: Path = THRESHOLD_JSON_FILE,
+    out_calibrator: Path = CALIBRATOR_PKL_FILE,
+) -> Dict[str, Any]:
+    if model_path is None:
+        v5_model = MODELS_DIR / "lgbm_pairwise_v5.txt"
+        v4_model = MODELS_DIR / "lgbm_pairwise_v4.txt"
+        model_path = v5_model if v5_model.exists() else (v4_model if v4_model.exists() else MODEL_TXT_FILE)
+
     print("=" * 90)
-    print("PHASE 10 / V4: THRESHOLD CALIBRATION & VALIDATION AUDIT")
-    print(f"Model       : {model_path}")
-    print(f"Val Parquet : {val_parquet}")
-    print(f"Top-K Cap   : {TOP_K_CAP}")
-    print(f"Dominant Gap: {DOMINANT_MARGIN_GAP} (min P={DOMINANT_MARGIN_MIN_P})")
+    print("PHASE 10 / V4/V5: THRESHOLD CALIBRATION & VALIDATION AUDIT")
+    print(f"Model          : {model_path}")
+    print(f"Val Parquet    : {val_parquet}")
+    print(f"Out Threshold  : {out_threshold}")
+    print(f"Out Calibrator : {out_calibrator}")
+    print(f"Top-K Cap      : {TOP_K_CAP}")
+    print(f"Dominant Gap   : {DOMINANT_MARGIN_GAP} (min P={DOMINANT_MARGIN_MIN_P})")
     print("=" * 90)
 
     if not model_path.exists():
-        # Fall back to v3 model if v4 model has not been trained yet
-        fallback_model = MODELS_DIR / "lgbm_pairwise_v3.txt"
-        if fallback_model.exists():
-            print(f"  [NOTE] {model_path} not found. Using baseline {fallback_model} for validation audit.")
-            model_path = fallback_model
+        fallback_v4 = MODELS_DIR / "lgbm_pairwise_v4.txt"
+        fallback_v3 = MODELS_DIR / "lgbm_pairwise_v3.txt"
+        if fallback_v4.exists():
+            print(f"  [NOTE] {model_path} not found. Falling back to {fallback_v4}.")
+            model_path = fallback_v4
+        elif fallback_v3.exists():
+            print(f"  [NOTE] {model_path} not found. Falling back to {fallback_v3}.")
+            model_path = fallback_v3
         else:
             raise FileNotFoundError(f"Model file not found: {model_path}")
 
@@ -383,7 +398,8 @@ def run_threshold_tuning_v4(model_path: Path = MODEL_TXT_FILE, val_parquet: Path
         "macro_precision": final_metrics["macro_precision"],
         "macro_recall": final_metrics["macro_recall"],
     }
-    with open(THRESHOLD_JSON_FILE, "w", encoding="utf-8") as f:
+    out_threshold.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_threshold, "w", encoding="utf-8") as f:
         json.dump(threshold_config, f, indent=2)
 
     with open(TUNING_REPORT_FILE, "w", encoding="utf-8") as f:
@@ -395,16 +411,24 @@ def run_threshold_tuning_v4(model_path: Path = MODEL_TXT_FILE, val_parquet: Path
             "final_metrics": final_metrics,
         }, f, indent=2)
 
-    print(f"Saved threshold configuration to {THRESHOLD_JSON_FILE}")
+    print(f"Saved threshold configuration to {out_threshold}")
     print(f"Saved tuning report to {TUNING_REPORT_FILE}")
     return threshold_config
 
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="Tune V4 Threshold and Isotonic Calibrator (Amazon ML Challenge 2026)")
-    parser.add_argument("--model", type=str, default=str(MODEL_TXT_FILE), help="Path to trained LightGBM model txt file")
+    parser = argparse.ArgumentParser(description="Tune V4/V5 Threshold and Isotonic Calibrator (Amazon ML Challenge 2026)")
+    parser.add_argument("--model", type=str, default=None, help="Path to trained LightGBM model txt file")
     parser.add_argument("--val-parquet", type=str, default=str(VAL_FEATURES_FILE), help="Path to validation feature parquet file")
+    parser.add_argument("--out-threshold", type=str, default=str(THRESHOLD_JSON_FILE), help="Output threshold JSON path")
+    parser.add_argument("--out-calibrator", type=str, default=str(CALIBRATOR_PKL_FILE), help="Output calibrator pkl path")
     args = parser.parse_args()
 
-    run_threshold_tuning_v4(model_path=Path(args.model), val_parquet=Path(args.val_parquet))
+    m_path = Path(args.model) if args.model else None
+    run_threshold_tuning_v4(
+        model_path=m_path,
+        val_parquet=Path(args.val_parquet),
+        out_threshold=Path(args.out_threshold),
+        out_calibrator=Path(args.out_calibrator),
+    )

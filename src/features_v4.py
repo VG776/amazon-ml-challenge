@@ -20,6 +20,7 @@ import re
 import sys
 import time
 import json
+import argparse
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import numpy as np
@@ -156,13 +157,21 @@ def compute_pairwise_features_polars(pairs_table: pl.DataFrame) -> pl.DataFrame:
     blocked_by_u = _extract_flag("blocked_by_pass_u")
     blocked_by_v = _extract_flag("blocked_by_pass_v")
     blocked_by_w = _extract_flag("blocked_by_pass_w")
+    blocked_by_x = _extract_flag("blocked_by_pass_x")
+    blocked_by_y = _extract_flag("blocked_by_pass_y")
 
     num_passes = (
         blocked_by_c + blocked_by_s + blocked_by_e + blocked_by_f +
         blocked_by_h + blocked_by_i + blocked_by_j + blocked_by_m +
         blocked_by_p + blocked_by_q + blocked_by_r + blocked_by_u +
-        blocked_by_v + blocked_by_w
+        blocked_by_v + blocked_by_w + blocked_by_x + blocked_by_y
     ).astype(np.int8)
+
+    def _extract_float(col_name):
+        return pairs_table[col_name].to_numpy().astype(np.float32) if col_name in pairs_table.columns else np.zeros(n, dtype=np.float32)
+
+    tfidf_name_cosine = _extract_float("tfidf_name_cosine")
+    tfidf_addr_cosine = _extract_float("tfidf_addr_cosine")
 
     # ---- NAME FEATURES (17) ----
     name_exact_match = np.array([1 if (n1 == n2 and n1 != '') else 0 for n1, n2 in zip(s1_names, cand_names)], dtype=np.int8)
@@ -241,7 +250,7 @@ def compute_pairwise_features_polars(pairs_table: pl.DataFrame) -> pl.DataFrame:
         "source1_entity_id": s1_ids,
         "target_entity_id": cand_ids,
 
-        # Provenance (15)
+        # Provenance (17)
         "blocked_by_pass_c": blocked_by_c,
         "blocked_by_pass_s": blocked_by_s,
         "blocked_by_pass_e": blocked_by_e,
@@ -256,12 +265,18 @@ def compute_pairwise_features_polars(pairs_table: pl.DataFrame) -> pl.DataFrame:
         "blocked_by_pass_u": blocked_by_u,
         "blocked_by_pass_v": blocked_by_v,
         "blocked_by_pass_w": blocked_by_w,
+        "blocked_by_pass_x": blocked_by_x,
+        "blocked_by_pass_y": blocked_by_y,
         "num_blocking_passes": num_passes,
 
         # Metadata & Hubs (3)
         "cand_is_s2": cand_is_s2,
         "s1_cand_count_log": s1_cand_count_log,
         "target_fan_in_log": target_fan_in_log,
+
+        # TF-IDF Cosine (2)
+        "tfidf_name_cosine": tfidf_name_cosine,
+        "tfidf_addr_cosine": tfidf_addr_cosine,
 
         # Name features (17)
         "name_exact_match": name_exact_match,
@@ -316,6 +331,25 @@ def compute_pairwise_features_polars(pairs_table: pl.DataFrame) -> pl.DataFrame:
 
         # Reverse groupby: Within-Target S1 rankings
         pl.col("addr_token_set_ratio").rank(descending=True, method="dense").over("target_entity_id").cast(pl.Float32).alias("rank_s1_in_target"),
+
+        # TF-IDF Rank & Gap features (4)
+        pl.when(pl.col("tfidf_name_cosine") > 0.0)
+          .then(pl.col("tfidf_name_cosine").rank(descending=True, method="dense").over("source1_entity_id"))
+          .otherwise(999.0)
+          .cast(pl.Float32)
+          .alias("tfidf_name_rank"),
+        (pl.col("tfidf_name_cosine").max().over("source1_entity_id") - pl.col("tfidf_name_cosine"))
+          .cast(pl.Float32)
+          .alias("tfidf_name_gap"),
+
+        pl.when(pl.col("tfidf_addr_cosine") > 0.0)
+          .then(pl.col("tfidf_addr_cosine").rank(descending=True, method="dense").over("source1_entity_id"))
+          .otherwise(999.0)
+          .cast(pl.Float32)
+          .alias("tfidf_addr_rank"),
+        (pl.col("tfidf_addr_cosine").max().over("source1_entity_id") - pl.col("tfidf_addr_cosine"))
+          .cast(pl.Float32)
+          .alias("tfidf_addr_gap"),
     ])
 
     # Ratio to runner-up & Mutual Top-1 Stable Pair flag
@@ -357,6 +391,10 @@ def generate_candidate_features_v4(
 
     con = duckdb.connect()
     con.execute(f"PRAGMA threads={threads};")
+    import psutil
+    total_ram_gb = psutil.virtual_memory().total / (1024 ** 3)
+    duckdb_ram_limit = min(int(total_ram_gb * 0.70), 80)
+    con.execute(f"PRAGMA max_memory='{duckdb_ram_limit}GB';")
     register_duckdb_unidecode(con)
 
     s1_tsv_name = "test_source1.tsv" if is_test else "train_source1.tsv"
@@ -427,9 +465,17 @@ def generate_candidate_features_v4(
     # 4. Load Candidate Pairs & Ground Truth
     print(f"\n[3/5] Loading candidate pairs from {cand_path}...")
     t0 = time.time()
+    sample_df = pl.read_csv(cand_path, separator="\t", n_rows=1)
+    cand_cols = sample_df.columns
+    s1_col = "source1_entity_id" if "source1_entity_id" in cand_cols else "s1_id"
+    cand_col = "target_entity_id" if "target_entity_id" in cand_cols else ("cand_id" if "cand_id" in cand_cols else "candidate_id")
+
+    extra_cols = [c for c in cand_cols if c not in (s1_col, cand_col)]
+    extra_select = (", " + ", ".join([f'"{c}"' for c in extra_cols])) if extra_cols else ""
+
     con.execute(f"""
         CREATE OR REPLACE TABLE raw_candidates AS
-        SELECT source1_entity_id AS s1_id, target_entity_id AS cand_id
+        SELECT "{s1_col}" AS s1_id, "{cand_col}" AS cand_id {extra_select}
         FROM read_csv('{cand_path.as_posix()}', delim='\\t', header=True, all_varchar=True);
     """)
 
@@ -458,33 +504,400 @@ def generate_candidate_features_v4(
     print("\n[4/5] Extracting candidate pairs and provenance into memory...")
     t0 = time.time()
 
-    con.execute(r"""
-        CREATE OR REPLACE TABLE pass_c_prov AS
-        SELECT c.s1_id, c.cand_id FROM raw_candidates c
-        INNER JOIN active_s1 s ON c.s1_id = s.entity_id
-        INNER JOIN targets t ON c.cand_id = t.entity_id
-        WHERE s.country = t.country AND s.norm_name = t.norm_name AND s.norm_name != '';
+    # Check if raw_candidates already has all provenance columns from blocking_v4
+    raw_cols = set(con.execute("SELECT * FROM raw_candidates LIMIT 0").df().columns)
+    has_full_prov = all(
+        f"blocked_by_pass_{p}" in raw_cols
+        for p in ["c", "s", "e", "f", "h", "i", "j", "m", "p", "q", "r", "u", "v", "w"]
+    )
 
-        CREATE OR REPLACE TABLE pass_s_prov AS
-        SELECT c.s1_id, c.cand_id FROM raw_candidates c
-        INNER JOIN active_s1 s ON c.s1_id = s.entity_id
-        INNER JOIN targets t ON c.cand_id = t.entity_id
-        WHERE s.country = t.country AND s.sorted_addr = t.sorted_addr AND s.sorted_addr != '';
+    if not has_full_prov:
+        print("  Computing full 14-pass SQL provenance on candidate pairs...")
+        con.execute(f"""
+            -- Pass C: Exact name in country
+            CREATE OR REPLACE TABLE pass_c_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN active_s1 s ON c.s1_id = s.entity_id
+            INNER JOIN targets t ON c.cand_id = t.entity_id
+            WHERE s.country = t.country AND s.norm_name = t.norm_name AND s.norm_name != '';
 
-        CREATE OR REPLACE TABLE pass_e_prov AS
-        SELECT c.s1_id, c.cand_id FROM raw_candidates c
-        INNER JOIN active_s1 s ON c.s1_id = s.entity_id
-        INNER JOIN targets t ON c.cand_id = t.entity_id
-        WHERE s.country = t.country AND s.sorted_name = t.sorted_name AND s.sorted_name != '';
+            -- Pass S: Sorted address in country (DF <= 25)
+            CREATE OR REPLACE TABLE target_sorted_addr_df AS
+            SELECT country, sorted_addr, COUNT(*) AS df
+            FROM targets WHERE sorted_addr != '' GROUP BY country, sorted_addr;
 
-        CREATE OR REPLACE TABLE pass_w_prov AS
-        SELECT c.s1_id, c.cand_id FROM raw_candidates c
-        INNER JOIN active_s1 s ON c.s1_id = s.entity_id
-        INNER JOIN targets t ON c.cand_id = t.entity_id
-        WHERE s.country = t.country
-          AND REPLACE(s.norm_name, ' ', '') = REPLACE(t.norm_name, ' ', '')
-          AND LENGTH(REPLACE(s.norm_name, ' ', '')) >= 6;
-    """)
+            CREATE OR REPLACE TABLE pass_s_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN active_s1 s ON c.s1_id = s.entity_id
+            INNER JOIN targets t ON c.cand_id = t.entity_id
+            INNER JOIN target_sorted_addr_df d ON d.country = s.country AND d.sorted_addr = s.sorted_addr
+            WHERE s.country = t.country AND s.sorted_addr = t.sorted_addr AND s.sorted_addr != '' AND d.df <= 25;
+
+            -- Pass E: Sorted name in country
+            CREATE OR REPLACE TABLE pass_e_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN active_s1 s ON c.s1_id = s.entity_id
+            INNER JOIN targets t ON c.cand_id = t.entity_id
+            WHERE s.country = t.country AND s.sorted_name = t.sorted_name AND s.sorted_name != '';
+
+            -- Pass F: Rare name token (DF <= 100)
+            CREATE OR REPLACE TABLE target_tokens AS
+            SELECT entity_id, country, token
+            FROM (SELECT entity_id, country, unnest(string_split(norm_name, ' ')) AS token FROM targets WHERE norm_name != '')
+            WHERE LENGTH(token) >= 3 AND token NOT IN {NAME_STOPWORDS_SQL};
+
+            CREATE OR REPLACE TABLE token_df AS
+            SELECT country, token, COUNT(*) AS df FROM target_tokens GROUP BY country, token;
+
+            CREATE OR REPLACE TABLE s1_rare_token AS
+            SELECT s1_id, country, token, df, rnk FROM (
+                SELECT s.entity_id AS s1_id, s.country, t.token, df.df,
+                       ROW_NUMBER() OVER (PARTITION BY s.entity_id ORDER BY df.df ASC, LENGTH(t.token) DESC) AS rnk
+                FROM active_s1 s,
+                LATERAL (SELECT unnest(string_split(s.norm_name, ' ')) AS token) t
+                INNER JOIN token_df df ON s.country = df.country AND t.token = df.token
+                WHERE LENGTH(t.token) >= 3 AND t.token NOT IN {NAME_STOPWORDS_SQL} AND df.df > 0 AND df.df <= 100
+            ) WHERE rnk <= 1;
+
+            CREATE OR REPLACE TABLE pass_f_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN s1_rare_token s ON c.s1_id = s.s1_id
+            INNER JOIN target_tokens t ON c.cand_id = t.entity_id AND s.country = t.country AND s.token = t.token
+            WHERE s.rnk = 1;
+
+            -- Pass H: Rare address token (DF <= 30)
+            CREATE OR REPLACE TABLE addr_target_tokens AS
+            SELECT entity_id, country, token
+            FROM (SELECT entity_id, country, unnest(string_split(norm_addr, ' ')) AS token FROM targets WHERE norm_addr != '')
+            WHERE LENGTH(token) >= 4 AND token NOT IN {ADDR_STOPWORDS_SQL} AND NOT regexp_matches(token, '^\\d+$');
+
+            CREATE OR REPLACE TABLE addr_token_df AS
+            SELECT country, token, COUNT(*) AS df FROM addr_target_tokens GROUP BY country, token;
+
+            CREATE OR REPLACE TABLE s1_rare_addr_token AS
+            SELECT s1_id, country, token, df, rnk FROM (
+                SELECT s.entity_id AS s1_id, s.country, t.token, df.df,
+                       ROW_NUMBER() OVER (PARTITION BY s.entity_id ORDER BY df.df ASC, LENGTH(t.token) DESC) AS rnk
+                FROM active_s1 s,
+                LATERAL (SELECT unnest(string_split(s.norm_addr, ' ')) AS token) t
+                INNER JOIN addr_token_df df ON s.country = df.country AND t.token = df.token
+                WHERE LENGTH(t.token) >= 4 AND t.token NOT IN {ADDR_STOPWORDS_SQL}
+                  AND NOT regexp_matches(t.token, '^\\d+$')
+                  AND df.df > 0 AND df.df <= 30
+            ) WHERE rnk <= 1;
+
+            CREATE OR REPLACE TABLE pass_h_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN s1_rare_addr_token s ON c.s1_id = s.s1_id
+            INNER JOIN addr_target_tokens t ON c.cand_id = t.entity_id AND s.country = t.country AND s.token = t.token
+            WHERE s.rnk = 1;
+
+            -- Pass I: Numeric anchor (5-6 digit ZIP/PIN, DF <= 200)
+            CREATE OR REPLACE TABLE target_numeric_anchors AS
+            SELECT entity_id, country, anchor FROM (
+                SELECT entity_id, country,
+                       UNNEST(regexp_extract_all(COALESCE(norm_addr, ''), '\\b(\\d{{5,6}})\\b', 1)) AS anchor
+                FROM targets WHERE norm_addr != ''
+            ) WHERE NOT (LENGTH(anchor) = 4 AND CAST(anchor AS INTEGER) BETWEEN 1900 AND 2026);
+
+            CREATE OR REPLACE TABLE s1_numeric_anchors AS
+            SELECT entity_id AS s1_id, country, anchor FROM (
+                SELECT entity_id, country,
+                       UNNEST(regexp_extract_all(COALESCE(norm_addr, ''), '\\b(\\d{{5,6}})\\b', 1)) AS anchor
+                FROM active_s1 WHERE norm_addr != ''
+            ) WHERE NOT (LENGTH(anchor) = 4 AND CAST(anchor AS INTEGER) BETWEEN 1900 AND 2026);
+
+            CREATE OR REPLACE TABLE anchor_df AS
+            SELECT country, anchor, COUNT(DISTINCT entity_id) AS df
+            FROM target_numeric_anchors GROUP BY country, anchor;
+
+            CREATE OR REPLACE TABLE pass_i_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN s1_numeric_anchors s ON c.s1_id = s.s1_id
+            INNER JOIN target_numeric_anchors t ON c.cand_id = t.entity_id AND s.country = t.country AND s.anchor = t.anchor
+            INNER JOIN anchor_df adf ON adf.country = s.country AND adf.anchor = s.anchor
+            WHERE adf.df <= 200;
+
+            -- Pass J & Pass W: Core sorted name & Space-stripped brand
+            CREATE OR REPLACE TABLE active_s1_stripped AS
+            SELECT entity_id, country,
+                TRIM(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(
+                    norm_name,
+                    '\\bpvt\\b|\\bprivate\\b|\\bpub\\b|\\bpublic\\b', '', 'g'),
+                    '\\bltd\\b|\\blimited\\b|\\bcorp\\b|\\bcorporation\\b|\\binc\\b|\\bincorporated\\b', '', 'g'),
+                    '\\bllc\\b|\\bpllc\\b|\\bllp\\b|\\blp\\b|\\bpc\\b|\\bco\\b|\\bcompany\\b', '', 'g'),
+                    '\\bsarl\\b|\\bsas\\b|\\bsci\\b|\\beurl\\b|\\bselarl\\b|\\bsa\\b|\\bgie\\b', '', 'g'),
+                    '\\s+', ' ', 'g')) AS stripped_name
+            FROM active_s1 WHERE LENGTH(norm_name) >= 4;
+
+            CREATE OR REPLACE TABLE active_s1_core AS
+            SELECT entity_id, country,
+                array_to_string(list_sort(string_split(stripped_name, ' ')), ' ') AS core_sorted_name,
+                REPLACE(stripped_name, ' ', '') AS core_nospace
+            FROM active_s1_stripped WHERE LENGTH(stripped_name) >= 5;
+
+            CREATE OR REPLACE TABLE targets_stripped AS
+            SELECT entity_id, country,
+                TRIM(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(
+                    norm_name,
+                    '\\bpvt\\b|\\bprivate\\b|\\bpub\\b|\\bpublic\\b', '', 'g'),
+                    '\\bltd\\b|\\blimited\\b|\\bcorp\\b|\\bcorporation\\b|\\binc\\b|\\bincorporated\\b', '', 'g'),
+                    '\\bllc\\b|\\bpllc\\b|\\bllp\\b|\\blp\\b|\\bpc\\b|\\bco\\b|\\bcompany\\b', '', 'g'),
+                    '\\bsarl\\b|\\bsas\\b|\\bsci\\b|\\beurl\\b|\\bselarl\\b|\\bsa\\b|\\bgie\\b', '', 'g'),
+                    '\\s+', ' ', 'g')) AS stripped_name
+            FROM targets WHERE LENGTH(norm_name) >= 4;
+
+            CREATE OR REPLACE TABLE targets_core AS
+            SELECT entity_id, country,
+                array_to_string(list_sort(string_split(stripped_name, ' ')), ' ') AS core_sorted_name,
+                REPLACE(stripped_name, ' ', '') AS core_nospace
+            FROM targets_stripped WHERE LENGTH(stripped_name) >= 5;
+
+            CREATE OR REPLACE TABLE target_core_df AS
+            SELECT country, core_sorted_name, COUNT(*) AS df
+            FROM targets_core WHERE core_sorted_name != '' GROUP BY country, core_sorted_name;
+
+            CREATE OR REPLACE TABLE pass_j_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN active_s1_core s ON c.s1_id = s.entity_id
+            INNER JOIN targets_core t ON c.cand_id = t.entity_id AND s.country = t.country AND s.core_sorted_name = t.core_sorted_name
+            INNER JOIN target_core_df d ON s.country = d.country AND s.core_sorted_name = d.core_sorted_name
+            WHERE d.df <= 100;
+
+            CREATE OR REPLACE TABLE target_nospace_df AS
+            SELECT country, core_nospace, COUNT(*) AS df
+            FROM targets_core WHERE LENGTH(core_nospace) >= 6 GROUP BY country, core_nospace;
+
+            CREATE OR REPLACE TABLE pass_w_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN active_s1_core s ON c.s1_id = s.entity_id
+            INNER JOIN targets_core t ON c.cand_id = t.entity_id AND s.country = t.country AND s.core_nospace = t.core_nospace
+            INNER JOIN target_nospace_df d ON s.country = d.country AND s.core_nospace = d.core_nospace
+            WHERE LENGTH(s.core_nospace) >= 6 AND d.df <= 50;
+
+            -- Pass M: Composite rare name token pair (DF <= 25)
+            CREATE OR REPLACE TABLE s1_token_pair AS
+            WITH ranked AS (
+                SELECT s.entity_id AS s1_id, s.country, t.token, df.df,
+                       ROW_NUMBER() OVER (PARTITION BY s.entity_id ORDER BY df.df ASC, LENGTH(t.token) DESC) AS rnk
+                FROM active_s1 s,
+                LATERAL (SELECT unnest(string_split(s.norm_name, ' ')) AS token) t
+                INNER JOIN token_df df ON s.country = df.country AND t.token = df.token
+                WHERE LENGTH(t.token) >= 3 AND t.token NOT IN {NAME_STOPWORDS_SQL} AND df.df > 0
+            )
+            SELECT r1.s1_id, r1.country,
+                   CASE WHEN r1.token <= r2.token THEN r1.token || '_' || r2.token
+                        ELSE r2.token || '_' || r1.token END AS composite_key
+            FROM ranked r1 INNER JOIN ranked r2
+              ON r1.s1_id = r2.s1_id AND r1.rnk = 1 AND r2.rnk = 2
+            WHERE r1.df <= 500;
+
+            CREATE OR REPLACE TABLE target_token_pair AS
+            WITH ranked AS (
+                SELECT tt.entity_id, tt.country, tt.token, df.df,
+                       ROW_NUMBER() OVER (PARTITION BY tt.entity_id ORDER BY df.df ASC, LENGTH(tt.token) DESC) AS rnk
+                FROM target_tokens tt
+                INNER JOIN token_df df ON tt.country = df.country AND tt.token = df.token
+                WHERE df.df > 0
+            )
+            SELECT r1.entity_id, r1.country,
+                   CASE WHEN r1.token <= r2.token THEN r1.token || '_' || r2.token
+                        ELSE r2.token || '_' || r1.token END AS composite_key
+            FROM ranked r1 INNER JOIN ranked r2
+              ON r1.entity_id = r2.entity_id AND r1.rnk = 1 AND r2.rnk = 2
+            WHERE r1.df <= 500;
+
+            CREATE OR REPLACE TABLE composite_key_df AS
+            SELECT country, composite_key, COUNT(DISTINCT entity_id) AS df
+            FROM target_token_pair GROUP BY country, composite_key;
+
+            CREATE OR REPLACE TABLE pass_m_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN s1_token_pair s ON c.s1_id = s.s1_id
+            INNER JOIN target_token_pair t ON c.cand_id = t.entity_id AND s.country = t.country AND s.composite_key = t.composite_key
+            INNER JOIN composite_key_df d ON d.country = s.country AND d.composite_key = s.composite_key
+            WHERE d.df <= 25;
+
+            -- Pass P: Postal prefix (3 digits) + rarest address token (DF <= 25)
+            CREATE OR REPLACE TABLE s1_postal_prefix AS
+            SELECT DISTINCT s1_id, country, LEFT(anchor, 3) AS postal_prefix FROM s1_numeric_anchors;
+
+            CREATE OR REPLACE TABLE target_postal_prefix AS
+            SELECT DISTINCT entity_id, country, LEFT(anchor, 3) AS postal_prefix FROM target_numeric_anchors;
+
+            CREATE OR REPLACE TABLE s1_rare_addr_for_p AS
+            SELECT s1_id, country, token FROM (
+                SELECT s.entity_id AS s1_id, s.country, t.token, df.df,
+                       ROW_NUMBER() OVER (PARTITION BY s.entity_id ORDER BY df.df ASC, LENGTH(t.token) DESC) AS rnk
+                FROM active_s1 s,
+                LATERAL (SELECT unnest(string_split(s.norm_addr, ' ')) AS token) t
+                INNER JOIN addr_token_df df ON s.country = df.country AND t.token = df.token
+                WHERE LENGTH(t.token) >= 4 AND t.token NOT IN {ADDR_STOPWORDS_SQL}
+                  AND NOT regexp_matches(t.token, '^\\d+$')
+                  AND df.df > 0 AND df.df <= 25
+            ) WHERE rnk = 1;
+
+            CREATE OR REPLACE TABLE target_rare_addr_for_p AS
+            SELECT entity_id, country, token FROM (
+                SELECT tt.entity_id, tt.country, tt.token, df.df,
+                       ROW_NUMBER() OVER (PARTITION BY tt.entity_id ORDER BY df.df ASC, LENGTH(tt.token) DESC) AS rnk
+                FROM addr_target_tokens tt
+                INNER JOIN addr_token_df df ON tt.country = df.country AND tt.token = df.token
+                WHERE df.df > 0 AND df.df <= 25
+            ) WHERE rnk = 1;
+
+            CREATE OR REPLACE TABLE pass_p_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN s1_postal_prefix s1p ON c.s1_id = s1p.s1_id
+            INNER JOIN s1_rare_addr_for_p s1r ON c.s1_id = s1r.s1_id AND s1p.country = s1r.country
+            INNER JOIN target_postal_prefix tp ON c.cand_id = tp.entity_id AND s1p.country = tp.country AND s1p.postal_prefix = tp.postal_prefix
+            INNER JOIN target_rare_addr_for_p tr ON c.cand_id = tr.entity_id AND tp.country = tr.country AND s1r.token = tr.token;
+
+            -- Pass Q: House number + rarest address token (DF <= 35)
+            CREATE OR REPLACE TABLE s1_house_tokens AS
+            SELECT entity_id AS s1_id, country,
+                   CAST(regexp_extract(num_str, '^[0]*([1-9][0-9]*)$', 1) AS VARCHAR) AS hnum,
+                   token
+            FROM (
+                SELECT entity_id, country,
+                       unnest(regexp_extract_all(norm_addr, '\\b(\\d{{1,5}})\\b', 1)) AS num_str,
+                       unnest(string_split(norm_addr, ' ')) AS token
+                FROM active_s1 WHERE norm_addr != ''
+            )
+            WHERE NOT (LENGTH(num_str) = 4 AND CAST(num_str AS INTEGER) BETWEEN 1900 AND 2026)
+              AND num_str != '0' AND num_str != ''
+              AND LENGTH(token) >= 4 AND token NOT IN {ADDR_STOPWORDS_SQL}
+              AND NOT regexp_matches(token, '^\\d+$');
+
+            CREATE OR REPLACE TABLE target_house_tokens AS
+            SELECT entity_id, country,
+                   CAST(regexp_extract(num_str, '^[0]*([1-9][0-9]*)$', 1) AS VARCHAR) AS hnum,
+                   token
+            FROM (
+                SELECT entity_id, country,
+                       unnest(regexp_extract_all(norm_addr, '\\b(\\d{{1,5}})\\b', 1)) AS num_str,
+                       unnest(string_split(norm_addr, ' ')) AS token
+                FROM targets WHERE norm_addr != ''
+            )
+            WHERE NOT (LENGTH(num_str) = 4 AND CAST(num_str AS INTEGER) BETWEEN 1900 AND 2026)
+              AND num_str != '0' AND num_str != ''
+              AND LENGTH(token) >= 4 AND token NOT IN {ADDR_STOPWORDS_SQL}
+              AND NOT regexp_matches(token, '^\\d+$');
+
+            CREATE OR REPLACE TABLE target_ht_df AS
+            SELECT country, hnum, token, COUNT(DISTINCT entity_id) AS df
+            FROM target_house_tokens GROUP BY country, hnum, token;
+
+            CREATE OR REPLACE TABLE pass_q_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN s1_house_tokens s ON c.s1_id = s.s1_id
+            INNER JOIN target_house_tokens t ON c.cand_id = t.entity_id AND s.country = t.country AND s.hnum = t.hnum AND s.token = t.token
+            INNER JOIN target_ht_df d ON s.country = d.country AND s.hnum = d.hnum AND s.token = d.token
+            WHERE d.df <= 35;
+
+            -- Pass R: 3-digit postal prefix + first 3 chars of core sorted name (DF <= 50)
+            CREATE OR REPLACE TABLE s1_postal3 AS
+            SELECT DISTINCT s1_id, country, LEFT(anchor, 3) AS postal3
+            FROM s1_numeric_anchors WHERE LENGTH(anchor) >= 3;
+
+            CREATE OR REPLACE TABLE target_postal3 AS
+            SELECT DISTINCT entity_id, country, LEFT(anchor, 3) AS postal3
+            FROM target_numeric_anchors WHERE LENGTH(anchor) >= 3;
+
+            CREATE OR REPLACE TABLE s1_core3 AS
+            SELECT entity_id AS s1_id, country, LEFT(core_sorted_name, 3) AS name3
+            FROM active_s1_core WHERE LENGTH(core_sorted_name) >= 3;
+
+            CREATE OR REPLACE TABLE target_core3 AS
+            SELECT entity_id, country, LEFT(core_sorted_name, 3) AS name3
+            FROM targets_core WHERE LENGTH(core_sorted_name) >= 3;
+
+            CREATE OR REPLACE TABLE pass_r_key_df AS
+            SELECT tp.country, tp.postal3, tc.name3, COUNT(DISTINCT tp.entity_id) AS df
+            FROM target_postal3 tp
+            INNER JOIN target_core3 tc ON tp.entity_id = tc.entity_id AND tp.country = tc.country
+            GROUP BY tp.country, tp.postal3, tc.name3;
+
+            CREATE OR REPLACE TABLE pass_r_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN s1_postal3 sp ON c.s1_id = sp.s1_id
+            INNER JOIN s1_core3 sc ON c.s1_id = sc.s1_id AND sp.country = sc.country
+            INNER JOIN target_postal3 tp ON c.cand_id = tp.entity_id AND sp.country = tp.country AND sp.postal3 = tp.postal3
+            INNER JOIN target_core3 tc ON c.cand_id = tc.entity_id AND tp.country = tc.country AND sc.name3 = tc.name3
+            INNER JOIN pass_r_key_df rdf ON rdf.country = sp.country AND rdf.postal3 = sp.postal3 AND rdf.name3 = sc.name3
+            WHERE rdf.df <= 50;
+
+            -- Pass U: Internal unit anchors + 4-char street prefix (DF <= 200)
+            CREATE OR REPLACE TABLE s1_units AS
+            SELECT entity_id AS s1_id, country,
+                   regexp_extract(norm_addr, '\\b(unit|ste|apt|flat|shop|lot)\\s+([a-z0-9]+)\\b', 2) AS unit_id,
+                   LEFT(norm_addr, 4) AS street4
+            FROM active_s1
+            WHERE regexp_extract(norm_addr, '\\b(unit|ste|apt|flat|shop|lot)\\s+([a-z0-9]+)\\b', 2) != '';
+
+            CREATE OR REPLACE TABLE target_units AS
+            SELECT entity_id, country,
+                   regexp_extract(norm_addr, '\\b(unit|ste|apt|flat|shop|lot)\\s+([a-z0-9]+)\\b', 2) AS unit_id,
+                   LEFT(norm_addr, 4) AS street4
+            FROM targets
+            WHERE regexp_extract(norm_addr, '\\b(unit|ste|apt|flat|shop|lot)\\s+([a-z0-9]+)\\b', 2) != '';
+
+            CREATE OR REPLACE TABLE unit_df AS
+            SELECT country, unit_id, street4, COUNT(DISTINCT entity_id) AS df
+            FROM target_units GROUP BY country, unit_id, street4;
+
+            CREATE OR REPLACE TABLE pass_u_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN s1_units s ON c.s1_id = s.s1_id
+            INNER JOIN target_units t ON c.cand_id = t.entity_id AND s.country = t.country AND s.unit_id = t.unit_id AND s.street4 = t.street4
+            INNER JOIN unit_df udf ON udf.country = s.country AND udf.unit_id = s.unit_id AND udf.street4 = s.street4
+            WHERE udf.df <= 200;
+
+            -- Pass V: Flexible Composite rare address tokens (ranks 1..5, composite DF <= 25)
+            CREATE OR REPLACE TABLE s1_addr_token_pair AS
+            WITH ranked AS (
+                SELECT s.entity_id AS s1_id, s.country, t.token, df.df,
+                       ROW_NUMBER() OVER (PARTITION BY s.entity_id ORDER BY df.df ASC, LENGTH(t.token) DESC) AS rnk
+                FROM active_s1 s,
+                LATERAL (SELECT unnest(string_split(s.norm_addr, ' ')) AS token) t
+                INNER JOIN addr_token_df df ON s.country = df.country AND t.token = df.token
+                WHERE LENGTH(t.token) >= 4 AND t.token NOT IN {ADDR_STOPWORDS_SQL}
+                  AND NOT regexp_matches(t.token, '^\\d+$')
+                  AND df.df > 0
+            )
+            SELECT r1.s1_id, r1.country,
+                   CASE WHEN r1.token <= r2.token THEN r1.token || '_' || r2.token
+                        ELSE r2.token || '_' || r1.token END AS addr_pair_key
+            FROM ranked r1 INNER JOIN ranked r2
+              ON r1.s1_id = r2.s1_id AND r1.rnk < r2.rnk
+            WHERE r1.rnk = 1 AND r1.df <= 200 AND r2.rnk <= 5;
+
+            CREATE OR REPLACE TABLE target_addr_token_pair AS
+            WITH ranked AS (
+                SELECT tt.entity_id, tt.country, tt.token, df.df,
+                       ROW_NUMBER() OVER (PARTITION BY tt.entity_id ORDER BY df.df ASC, LENGTH(tt.token) DESC) AS rnk
+                FROM addr_target_tokens tt
+                INNER JOIN addr_token_df df ON tt.country = df.country AND tt.token = df.token
+                WHERE df.df > 0
+            )
+            SELECT r1.entity_id, r1.country,
+                   CASE WHEN r1.token <= r2.token THEN r1.token || '_' || r2.token
+                        ELSE r2.token || '_' || r1.token END AS addr_pair_key
+            FROM ranked r1 INNER JOIN ranked r2
+              ON r1.entity_id = r2.entity_id AND r1.rnk < r2.rnk
+            WHERE r1.rnk = 1 AND r1.df <= 200 AND r2.rnk <= 5;
+
+            CREATE OR REPLACE TABLE target_addr_pair_df AS
+            SELECT country, addr_pair_key, COUNT(DISTINCT entity_id) AS df
+            FROM target_addr_token_pair GROUP BY country, addr_pair_key;
+
+            CREATE OR REPLACE TABLE pass_v_prov AS
+            SELECT c.s1_id, c.cand_id FROM raw_candidates c
+            INNER JOIN s1_addr_token_pair s ON c.s1_id = s.s1_id
+            INNER JOIN target_addr_token_pair t ON c.cand_id = t.entity_id AND s.country = t.country AND s.addr_pair_key = t.addr_pair_key
+            INNER JOIN target_addr_pair_df d ON d.country = s.country AND d.addr_pair_key = s.addr_pair_key
+            WHERE d.df <= 25;
+        """)
 
     con.execute("""
         CREATE OR REPLACE TABLE s1_cand_count_tbl AS
@@ -494,42 +907,116 @@ def generate_candidate_features_v4(
         SELECT cand_id, COUNT(*) AS target_fan_in FROM raw_candidates GROUP BY cand_id;
     """)
 
-    pairs_table = con.execute("""
-        SELECT
-            c.s1_id,
-            c.cand_id,
-            s1.country AS s1_country,
-            COALESCE(s1.norm_name, '') AS s1_name,
-            COALESCE(s1.norm_addr, '') AS s1_addr,
-            COALESCE(t.norm_name, '') AS cand_name,
-            COALESCE(t.norm_addr, '') AS cand_addr,
-            COALESCE(t.country, '') AS cand_country,
-            CASE WHEN SPLIT_PART(c.cand_id, '-', 1) = 'S2' THEN 1 ELSE 0 END AS cand_is_s2,
-            CASE WHEN gt.cand_id IS NOT NULL THEN 1 ELSE 0 END AS label,
-            COALESCE(cc.cand_count, 1) AS s1_cand_count,
-            COALESCE(tfi.target_fan_in, 1) AS target_fan_in,
-            CASE WHEN pc.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_c,
-            CASE WHEN ps.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_s,
-            CASE WHEN pe.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_e,
-            CASE WHEN pw.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_w
-        FROM raw_candidates c
-        INNER JOIN active_s1 s1 ON c.s1_id = s1.entity_id
-        INNER JOIN targets t ON c.cand_id = t.entity_id
-        LEFT JOIN pass_c_prov pc ON c.s1_id = pc.s1_id AND c.cand_id = pc.cand_id
-        LEFT JOIN pass_s_prov ps ON c.s1_id = ps.s1_id AND c.cand_id = ps.cand_id
-        LEFT JOIN pass_e_prov pe ON c.s1_id = pe.s1_id AND c.cand_id = pe.cand_id
-        LEFT JOIN pass_w_prov pw ON c.s1_id = pw.s1_id AND c.cand_id = pw.cand_id
-        LEFT JOIN ground_truth_pairs gt ON c.s1_id = gt.s1_id AND c.cand_id = gt.cand_id
-        LEFT JOIN s1_cand_count_tbl cc ON c.s1_id = cc.s1_id
-        LEFT JOIN target_fan_in_tbl tfi ON c.cand_id = tfi.cand_id
-        ORDER BY c.s1_id, c.cand_id;
-    """).pl()
+    has_tfidf = "tfidf_name_cosine" in raw_cols and "tfidf_addr_cosine" in raw_cols
+    tfidf_select_full = (
+        "COALESCE(TRY_CAST(c.tfidf_name_cosine AS FLOAT), 0.0) AS tfidf_name_cosine,\n"
+        "                COALESCE(TRY_CAST(c.tfidf_addr_cosine AS FLOAT), 0.0) AS tfidf_addr_cosine"
+    ) if has_tfidf else (
+        "0.0 AS tfidf_name_cosine,\n"
+        "                0.0 AS tfidf_addr_cosine"
+    )
+
+    if has_full_prov:
+        pairs_table = con.execute(f"""
+            SELECT
+                c.s1_id,
+                c.cand_id,
+                s1.country AS s1_country,
+                COALESCE(s1.norm_name, '') AS s1_name,
+                COALESCE(s1.norm_addr, '') AS s1_addr,
+                COALESCE(t.norm_name, '') AS cand_name,
+                COALESCE(t.norm_addr, '') AS cand_addr,
+                COALESCE(t.country, '') AS cand_country,
+                CASE WHEN SPLIT_PART(c.cand_id, '-', 1) = 'S2' THEN 1 ELSE 0 END AS cand_is_s2,
+                CASE WHEN gt.cand_id IS NOT NULL THEN 1 ELSE 0 END AS label,
+                COALESCE(cc.cand_count, 1) AS s1_cand_count,
+                COALESCE(tfi.target_fan_in, 1) AS target_fan_in,
+                COALESCE(TRY_CAST(c.blocked_by_pass_c AS INTEGER), 0) AS blocked_by_pass_c,
+                COALESCE(TRY_CAST(c.blocked_by_pass_s AS INTEGER), 0) AS blocked_by_pass_s,
+                COALESCE(TRY_CAST(c.blocked_by_pass_e AS INTEGER), 0) AS blocked_by_pass_e,
+                COALESCE(TRY_CAST(c.blocked_by_pass_f AS INTEGER), 0) AS blocked_by_pass_f,
+                COALESCE(TRY_CAST(c.blocked_by_pass_h AS INTEGER), 0) AS blocked_by_pass_h,
+                COALESCE(TRY_CAST(c.blocked_by_pass_i AS INTEGER), 0) AS blocked_by_pass_i,
+                COALESCE(TRY_CAST(c.blocked_by_pass_j AS INTEGER), 0) AS blocked_by_pass_j,
+                COALESCE(TRY_CAST(c.blocked_by_pass_m AS INTEGER), 0) AS blocked_by_pass_m,
+                COALESCE(TRY_CAST(c.blocked_by_pass_p AS INTEGER), 0) AS blocked_by_pass_p,
+                COALESCE(TRY_CAST(c.blocked_by_pass_q AS INTEGER), 0) AS blocked_by_pass_q,
+                COALESCE(TRY_CAST(c.blocked_by_pass_r AS INTEGER), 0) AS blocked_by_pass_r,
+                COALESCE(TRY_CAST(c.blocked_by_pass_u AS INTEGER), 0) AS blocked_by_pass_u,
+                COALESCE(TRY_CAST(c.blocked_by_pass_v AS INTEGER), 0) AS blocked_by_pass_v,
+                COALESCE(TRY_CAST(c.blocked_by_pass_w AS INTEGER), 0) AS blocked_by_pass_w,
+                COALESCE(TRY_CAST(c.blocked_by_pass_x AS INTEGER), 0) AS blocked_by_pass_x,
+                COALESCE(TRY_CAST(c.blocked_by_pass_y AS INTEGER), 0) AS blocked_by_pass_y,
+                {tfidf_select_full}
+            FROM raw_candidates c
+            INNER JOIN active_s1 s1 ON c.s1_id = s1.entity_id
+            INNER JOIN targets t ON c.cand_id = t.entity_id
+            LEFT JOIN ground_truth_pairs gt ON c.s1_id = gt.s1_id AND c.cand_id = gt.cand_id
+            LEFT JOIN s1_cand_count_tbl cc ON c.s1_id = cc.s1_id
+            LEFT JOIN target_fan_in_tbl tfi ON c.cand_id = tfi.cand_id
+            ORDER BY c.s1_id, c.cand_id;
+        """).pl()
+    else:
+        pairs_table = con.execute("""
+            SELECT
+                c.s1_id,
+                c.cand_id,
+                s1.country AS s1_country,
+                COALESCE(s1.norm_name, '') AS s1_name,
+                COALESCE(s1.norm_addr, '') AS s1_addr,
+                COALESCE(t.norm_name, '') AS cand_name,
+                COALESCE(t.norm_addr, '') AS cand_addr,
+                COALESCE(t.country, '') AS cand_country,
+                CASE WHEN SPLIT_PART(c.cand_id, '-', 1) = 'S2' THEN 1 ELSE 0 END AS cand_is_s2,
+                CASE WHEN gt.cand_id IS NOT NULL THEN 1 ELSE 0 END AS label,
+                COALESCE(cc.cand_count, 1) AS s1_cand_count,
+                COALESCE(tfi.target_fan_in, 1) AS target_fan_in,
+                CASE WHEN pc.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_c,
+                CASE WHEN ps.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_s,
+                CASE WHEN pe.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_e,
+                CASE WHEN pf.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_f,
+                CASE WHEN ph.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_h,
+                CASE WHEN pi.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_i,
+                CASE WHEN pj.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_j,
+                CASE WHEN pm.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_m,
+                CASE WHEN pp.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_p,
+                CASE WHEN pq.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_q,
+                CASE WHEN pr.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_r,
+                CASE WHEN pu.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_u,
+                CASE WHEN pv.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_v,
+                CASE WHEN pw.s1_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_pass_w,
+                0 AS blocked_by_pass_x,
+                0 AS blocked_by_pass_y,
+                0.0 AS tfidf_name_cosine,
+                0.0 AS tfidf_addr_cosine
+            FROM raw_candidates c
+            INNER JOIN active_s1 s1 ON c.s1_id = s1.entity_id
+            INNER JOIN targets t ON c.cand_id = t.entity_id
+            LEFT JOIN pass_c_prov pc ON c.s1_id = pc.s1_id AND c.cand_id = pc.cand_id
+            LEFT JOIN pass_s_prov ps ON c.s1_id = ps.s1_id AND c.cand_id = ps.cand_id
+            LEFT JOIN pass_e_prov pe ON c.s1_id = pe.s1_id AND c.cand_id = pe.cand_id
+            LEFT JOIN pass_f_prov pf ON c.s1_id = pf.s1_id AND c.cand_id = pf.cand_id
+            LEFT JOIN pass_h_prov ph ON c.s1_id = ph.s1_id AND c.cand_id = ph.cand_id
+            LEFT JOIN pass_i_prov pi ON c.s1_id = pi.s1_id AND c.cand_id = pi.cand_id
+            LEFT JOIN pass_j_prov pj ON c.s1_id = pj.s1_id AND c.cand_id = pj.cand_id
+            LEFT JOIN pass_m_prov pm ON c.s1_id = pm.s1_id AND c.cand_id = pm.cand_id
+            LEFT JOIN pass_p_prov pp ON c.s1_id = pp.s1_id AND c.cand_id = pp.cand_id
+            LEFT JOIN pass_q_prov pq ON c.s1_id = pq.s1_id AND c.cand_id = pq.cand_id
+            LEFT JOIN pass_r_prov pr ON c.s1_id = pr.s1_id AND c.cand_id = pr.cand_id
+            LEFT JOIN pass_u_prov pu ON c.s1_id = pu.s1_id AND c.cand_id = pu.cand_id
+            LEFT JOIN pass_v_prov pv ON c.s1_id = pv.s1_id AND c.cand_id = pv.cand_id
+            LEFT JOIN pass_w_prov pw ON c.s1_id = pw.s1_id AND c.cand_id = pw.cand_id
+            LEFT JOIN ground_truth_pairs gt ON c.s1_id = gt.s1_id AND c.cand_id = gt.cand_id
+            LEFT JOIN s1_cand_count_tbl cc ON c.s1_id = cc.s1_id
+            LEFT JOIN target_fan_in_tbl tfi ON c.cand_id = tfi.cand_id
+            ORDER BY c.s1_id, c.cand_id;
+        """).pl()
 
     n = len(pairs_table)
     print(f"  Extracted {n:,} candidate pairs in {time.time() - t0:.2f}s.")
 
     # 6. Vectorized Feature Computation
-    print("\n[5/5] Computing 58 vectorized pairwise features...")
+    print("\n[5/5] Computing 66 vectorized pairwise features...")
     t0 = time.time()
     df = compute_pairwise_features_polars(pairs_table)
     print(f"Features computed in {time.time() - t0:.2f}s.")
@@ -605,4 +1092,20 @@ def generate_candidate_features_v4(
 
 
 if __name__ == "__main__":
-    generate_candidate_features_v4()
+    parser = argparse.ArgumentParser(description="Generate candidate pairwise features")
+    parser.add_argument("--candidates", type=Path, default=None, help="Candidate pairs TSV path")
+    parser.add_argument("--s1-ids", type=Path, default=None, help="S1 IDs parquet path")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Dataset directory")
+    parser.add_argument("--output", type=Path, default=None, help="Output parquet path")
+    parser.add_argument("--threads", type=int, default=8, help="Number of threads")
+    parser.add_argument("--is-test", action="store_true", help="Test mode")
+    args = parser.parse_args()
+
+    generate_candidate_features_v4(
+        candidate_file=args.candidates,
+        s1_id_file=args.s1_ids,
+        data_dir=args.data_dir,
+        output_parquet=args.output,
+        is_test=args.is_test,
+        threads=args.threads,
+    )

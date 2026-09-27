@@ -26,6 +26,7 @@ Outputs:
   - outputs/blocking_v4_report.json
 """
 
+import argparse
 import json
 import os
 import re
@@ -36,12 +37,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import duckdb
 import numpy as np
+import polars as pl
 
 SRC_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SRC_DIR.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from fallback_retrieval import AdaptiveTFIDFFallback
 from normalize import (
     duckdb_clean_name_v4,
     duckdb_clean_addr_v4,
@@ -139,6 +142,10 @@ def run_blocking_v4(
     if con is None:
         con = duckdb.connect()
     con.execute(f"PRAGMA threads={threads};")
+    import psutil
+    total_ram_gb = psutil.virtual_memory().total / (1024 ** 3)
+    duckdb_ram_limit = min(int(total_ram_gb * 0.70), 80)
+    con.execute(f"PRAGMA max_memory='{duckdb_ram_limit}GB';")
     register_duckdb_unidecode(con)
 
     s1_tsv_name = "test_source1.tsv" if is_test else "train_source1.tsv"
@@ -687,6 +694,141 @@ def run_blocking_v4(
         ) GROUP BY s1_id, cand_id;
     """)
 
+    # 6b. Adaptive TF-IDF Fallback Retrieval (Pass X: Name, Pass Y: Address)
+    print("\n[6b/7] Running Adaptive TF-IDF Fallback for low-candidate S1 entities (Pass X/Y)...")
+    t_tfidf = time.time()
+
+    low_cand_s1_df = con.execute("""
+        WITH cand_counts AS (
+            SELECT s1_id, COUNT(*) AS cnt FROM union5_candidates GROUP BY s1_id
+        )
+        SELECT s.entity_id, s.country, s.norm_name, s.norm_addr,
+               COALESCE(c.cnt, 0) AS cand_count
+        FROM val_s1 s
+        LEFT JOIN cand_counts c ON s.entity_id = c.s1_id
+        WHERE COALESCE(c.cnt, 0) <= 5;
+    """).pl()
+    cand_counts_dict = dict(zip(low_cand_s1_df["entity_id"].to_list(), low_cand_s1_df["cand_count"].to_list()))
+    print(f"  Identified {len(low_cand_s1_df):,} S1 entities with <= 5 candidates needing fallback.")
+
+    if len(low_cand_s1_df) > 0:
+        targets_df = con.execute("SELECT entity_id, country, norm_name, norm_addr FROM targets").pl()
+        fallback_engine = AdaptiveTFIDFFallback()
+        fallback_engine.fit_from_dataframe(targets_df)
+
+        fallback_pairs = fallback_engine.query_fallback_batch(
+            s1_df=low_cand_s1_df,
+            cand_counts=cand_counts_dict,
+            name_threshold=0.65,
+            addr_threshold=0.65,
+        )
+
+        if fallback_pairs:
+            fallback_df = pl.DataFrame(fallback_pairs)
+            con.register("fallback_pairs_raw", fallback_df)
+            con.execute("""
+                CREATE OR REPLACE TABLE fallback_candidates AS
+                SELECT
+                    s1_id, cand_id,
+                    MAX(blocked_by_pass_x) AS blocked_by_pass_x,
+                    MAX(blocked_by_pass_y) AS blocked_by_pass_y,
+                    MAX(tfidf_name_cosine) AS tfidf_name_cosine,
+                    MIN(tfidf_name_rank)   AS tfidf_name_rank,
+                    MAX(tfidf_addr_cosine) AS tfidf_addr_cosine,
+                    MIN(tfidf_addr_rank)   AS tfidf_addr_rank
+                FROM fallback_pairs_raw
+                GROUP BY s1_id, cand_id;
+            """)
+        else:
+            con.execute("""
+                CREATE OR REPLACE TABLE fallback_candidates (
+                    s1_id VARCHAR, cand_id VARCHAR,
+                    blocked_by_pass_x INTEGER, blocked_by_pass_y INTEGER,
+                    tfidf_name_cosine FLOAT, tfidf_name_rank INTEGER,
+                    tfidf_addr_cosine FLOAT, tfidf_addr_rank INTEGER
+                );
+            """)
+    else:
+        con.execute("""
+            CREATE OR REPLACE TABLE fallback_candidates (
+                s1_id VARCHAR, cand_id VARCHAR,
+                blocked_by_pass_x INTEGER, blocked_by_pass_y INTEGER,
+                tfidf_name_cosine FLOAT, tfidf_name_rank INTEGER,
+                tfidf_addr_cosine FLOAT, tfidf_addr_rank INTEGER
+            );
+        """)
+
+    # Combine Union 5 and Fallback into union_all_candidates
+    con.execute("""
+        CREATE OR REPLACE TABLE union_all_candidates AS
+        SELECT
+            s1_id, cand_id,
+            MAX(blocked_by_pass_c) AS blocked_by_pass_c,
+            MAX(blocked_by_pass_s) AS blocked_by_pass_s,
+            MAX(blocked_by_pass_e) AS blocked_by_pass_e,
+            MAX(blocked_by_pass_f) AS blocked_by_pass_f,
+            MAX(blocked_by_pass_h) AS blocked_by_pass_h,
+            MAX(blocked_by_pass_i) AS blocked_by_pass_i,
+            MAX(blocked_by_pass_j) AS blocked_by_pass_j,
+            MAX(blocked_by_pass_m) AS blocked_by_pass_m,
+            MAX(blocked_by_pass_p) AS blocked_by_pass_p,
+            MAX(blocked_by_pass_q) AS blocked_by_pass_q,
+            MAX(blocked_by_pass_r) AS blocked_by_pass_r,
+            MAX(blocked_by_pass_u) AS blocked_by_pass_u,
+            MAX(blocked_by_pass_v) AS blocked_by_pass_v,
+            MAX(blocked_by_pass_w) AS blocked_by_pass_w,
+            MAX(blocked_by_pass_x) AS blocked_by_pass_x,
+            MAX(blocked_by_pass_y) AS blocked_by_pass_y,
+            (MAX(blocked_by_pass_c) + MAX(blocked_by_pass_s) + MAX(blocked_by_pass_e) +
+             MAX(blocked_by_pass_f) + MAX(blocked_by_pass_h) + MAX(blocked_by_pass_i) +
+             MAX(blocked_by_pass_j) + MAX(blocked_by_pass_m) + MAX(blocked_by_pass_p) +
+             MAX(blocked_by_pass_q) + MAX(blocked_by_pass_r) + MAX(blocked_by_pass_u) +
+             MAX(blocked_by_pass_v) + MAX(blocked_by_pass_w) + MAX(blocked_by_pass_x) +
+             MAX(blocked_by_pass_y)) AS num_blocking_passes,
+            MAX(tfidf_name_cosine) AS tfidf_name_cosine,
+            MIN(tfidf_name_rank)   AS tfidf_name_rank,
+            MAX(tfidf_addr_cosine) AS tfidf_addr_cosine,
+            MIN(tfidf_addr_rank)   AS tfidf_addr_rank
+        FROM (
+            SELECT
+                s1_id, cand_id,
+                blocked_by_pass_c, blocked_by_pass_s, blocked_by_pass_e,
+                blocked_by_pass_f, blocked_by_pass_h, blocked_by_pass_i,
+                blocked_by_pass_j, blocked_by_pass_m, blocked_by_pass_p,
+                blocked_by_pass_q, blocked_by_pass_r, blocked_by_pass_u,
+                blocked_by_pass_v, blocked_by_pass_w,
+                0 AS blocked_by_pass_x, 0 AS blocked_by_pass_y,
+                0.0 AS tfidf_name_cosine, 999 AS tfidf_name_rank,
+                0.0 AS tfidf_addr_cosine, 999 AS tfidf_addr_rank
+            FROM union5_candidates
+            UNION ALL
+            SELECT
+                s1_id, cand_id,
+                0 AS blocked_by_pass_c, 0 AS blocked_by_pass_s, 0 AS blocked_by_pass_e,
+                0 AS blocked_by_pass_f, 0 AS blocked_by_pass_h, 0 AS blocked_by_pass_i,
+                0 AS blocked_by_pass_j, 0 AS blocked_by_pass_m, 0 AS blocked_by_pass_p,
+                0 AS blocked_by_pass_q, 0 AS blocked_by_pass_r, 0 AS blocked_by_pass_u,
+                0 AS blocked_by_pass_v, 0 AS blocked_by_pass_w,
+                blocked_by_pass_x, blocked_by_pass_y,
+                tfidf_name_cosine, tfidf_name_rank,
+                tfidf_addr_cosine, tfidf_addr_rank
+            FROM fallback_candidates
+        )
+        GROUP BY s1_id, cand_id;
+
+        CREATE OR REPLACE TABLE union5_candidates AS
+        SELECT * FROM union_all_candidates;
+    """)
+
+    con.execute("""
+        CREATE OR REPLACE TABLE pass_x_candidates AS
+        SELECT s1_id, cand_id FROM union5_candidates WHERE blocked_by_pass_x = 1;
+
+        CREATE OR REPLACE TABLE pass_y_candidates AS
+        SELECT s1_id, cand_id FROM union5_candidates WHERE blocked_by_pass_y = 1;
+    """)
+    print(f"  Fallback retrieval completed in {time.time() - t_tfidf:.2f}s.")
+
     if not is_test and total_gt > 0:
         u5_stats = evaluate_recall(con, "union5_candidates", total_gt)
         stats = con.execute("""
@@ -698,7 +840,7 @@ def run_blocking_v4(
         """).fetchone()
 
         print("\n" + "=" * 90)
-        print(f"Union 5 (Phase 10 / V4) : {u5_stats['candidate_pairs']:,} pairs | Recall: {u5_stats['candidate_recall_pct']:.2f}% | Density: {u5_stats['positive_density_pct']:.2f}%")
+        print(f"Union All (V5 Blocking) : {u5_stats['candidate_pairs']:,} pairs | Recall: {u5_stats['candidate_recall_pct']:.2f}% | Density: {u5_stats['positive_density_pct']:.2f}%")
         print(f"Per-S1 Candidates       : Mean={stats[0]:.1f}, Median={stats[1]:.0f}, P95={stats[2]:.0f}, P99={stats[3]:.0f}, Max={stats[4]}")
         print("=" * 90)
 
@@ -708,7 +850,8 @@ def run_blocking_v4(
             ("F", "pass_f_candidates"), ("H", "pass_h_candidates"), ("I", "pass_i_candidates"),
             ("J", "pass_j_candidates"), ("M", "pass_m_candidates"), ("P", "pass_p_candidates"),
             ("Q", "pass_q_candidates"), ("R", "pass_r_candidates"), ("U", "pass_u_candidates"),
-            ("V", "pass_v_candidates"), ("W", "pass_w_candidates")
+            ("V", "pass_v_candidates"), ("W", "pass_w_candidates"),
+            ("X", "pass_x_candidates"), ("Y", "pass_y_candidates")
         ]:
             r = evaluate_recall(con, table_name, total_gt)
             recalls[f"pass_{pass_name}"] = r
@@ -777,8 +920,15 @@ def run_blocking_v4(
         print(f"\n[7/7] Exporting {u5_stats['candidate_pairs']:,} pairwise candidates to {output_tsv}...")
         con.execute(f"""
             COPY (
-                SELECT s1_id AS source1_entity_id, cand_id AS target_entity_id
-                FROM union5_candidates ORDER BY s1_id
+                SELECT s1_id AS source1_entity_id, cand_id AS target_entity_id,
+                       blocked_by_pass_c, blocked_by_pass_s, blocked_by_pass_e,
+                       blocked_by_pass_f, blocked_by_pass_h, blocked_by_pass_i,
+                       blocked_by_pass_j, blocked_by_pass_m, blocked_by_pass_p,
+                       blocked_by_pass_q, blocked_by_pass_r, blocked_by_pass_u,
+                       blocked_by_pass_v, blocked_by_pass_w, blocked_by_pass_x,
+                       blocked_by_pass_y, num_blocking_passes,
+                       tfidf_name_cosine, tfidf_name_rank, tfidf_addr_cosine, tfidf_addr_rank
+                FROM union5_candidates ORDER BY s1_id, cand_id
             ) TO '{output_tsv.as_posix()}' (DELIMITER '\\t', HEADER TRUE);
         """)
     tsv_mb = os.path.getsize(output_tsv) / (1024 * 1024)
@@ -786,8 +936,8 @@ def run_blocking_v4(
 
     report = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "phase": "Phase 10 / V4 Blocking (Union 5)",
-        "passes": "C, S, E, F, H, I, J, M, P, Q, R, U, V, W (14 passes)",
+        "phase": "Phase 10 / V5 Blocking (Union 5 + Adaptive TF-IDF X/Y)",
+        "passes": "C, S, E, F, H, I, J, M, P, Q, R, U, V, W, X, Y (16 passes)",
         "total_val_gt_pairs": total_gt,
         "union5": {
             **u5_stats,
@@ -810,4 +960,18 @@ def run_blocking_v4(
 
 
 if __name__ == "__main__":
-    run_blocking_v4()
+    parser = argparse.ArgumentParser(description="Run blocking candidate generation")
+    parser.add_argument("--train-s1", "--s1-file", dest="s1_file", type=Path, default=None, help="S1 IDs parquet path")
+    parser.add_argument("--output", type=Path, default=TSV_FILE, help="Output candidate TSV path")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Dataset directory")
+    parser.add_argument("--threads", type=int, default=8, help="Number of threads")
+    parser.add_argument("--is-test", action="store_true", help="Test mode")
+    args = parser.parse_args()
+
+    run_blocking_v4(
+        s1_file=args.s1_file,
+        output_tsv=args.output,
+        data_dir=args.data_dir,
+        is_test=args.is_test,
+        threads=args.threads,
+    )

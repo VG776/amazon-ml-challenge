@@ -9,3 +9,5 @@ output/
 *.tsv
 models/*.pkl
 .DS_Store
+*.parquet
+!configs/*.parquet
