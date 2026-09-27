@@ -1,11 +1,11 @@
 {
-  "threshold": 0.64,
+  "threshold": 0.62,
   "singleton_gate": 0.0,
   "top_k_cap": 10,
   "dominant_margin_gap": 0.15,
   "dominant_margin_min_p": 0.6,
   "use_calibration": true,
-  "macro_f05": 0.8393519881342542,
-  "macro_precision": 0.9177385714285713,
-  "macro_recall": 0.6988430793650673
+  "macro_f05": 0.885089635012602,
+  "macro_precision": 0.9464319920634918,
+  "macro_recall": 0.76756370634919
 }

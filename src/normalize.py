@@ -48,7 +48,10 @@ def register_duckdb_unidecode(con) -> None:
     if HAS_UNIDECODE:
         def unidecode_udf(text):
             return unidecode.unidecode(text) if text else ""
-        con.create_function("unidecode_udf", unidecode_udf, return_type="VARCHAR")
+        try:
+            con.create_function("unidecode_udf", unidecode_udf, return_type="VARCHAR")
+        except Exception:
+            pass
 
 
 # Characters to treat as punctuation in Python

@@ -722,17 +722,57 @@ def run_blocking_v4(
     # 7. Export to TSV
     t0 = time.time()
     if is_test:
-        print(f"\n[7/7] Exporting {u5_stats['candidate_pairs']:,} grouped candidate pairs to {output_tsv}...")
-        con.execute(f"""
-            CREATE OR REPLACE TABLE test_cand_export AS
-            SELECT s1.entity_id AS source1_entity_id,
-                   COALESCE(STRING_AGG(c.cand_id, ',' ORDER BY c.cand_id), '') AS candidate_entity_ids
-            FROM target_s1_ids s1
-            LEFT JOIN union5_candidates c ON s1.entity_id = c.s1_id
-            GROUP BY s1.entity_id ORDER BY s1.entity_id;
-
-            COPY test_cand_export TO '{output_tsv.as_posix()}' (DELIMITER '\\t', HEADER TRUE);
+        print(f"\n[7/7] Fast streaming export of {u5_stats['candidate_pairs']:,} candidates to {output_tsv}...")
+        # Step A: Pre-sort candidates in DuckDB across all threads (~10-15s)
+        con.execute("""
+            CREATE OR REPLACE TABLE sorted_test_cands AS
+            SELECT s1_id, cand_id FROM union5_candidates ORDER BY s1_id, cand_id;
         """)
+        # Step B: Fast streaming write in Python (O(N) single-pass without per-group sort overhead)
+        s1_ids_stream = [r[0] for r in con.execute("SELECT entity_id FROM target_s1_ids ORDER BY entity_id").fetchall()]
+        
+        output_tsv.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_tsv, "w", encoding="utf-8") as f:
+            f.write("source1_entity_id\tcandidate_entity_ids\n")
+            
+            cand_reader = con.execute("SELECT s1_id, cand_id FROM sorted_test_cands").to_arrow_reader(batch_size=500_000)
+            curr_s1_idx = 0
+            curr_s1_id = None
+            curr_cands = []
+            
+            for batch in cand_reader:
+                s1_arr = batch["s1_id"].to_pylist()
+                c_arr = batch["cand_id"].to_pylist()
+                
+                for s1_val, c_val in zip(s1_arr, c_arr):
+                    if s1_val != curr_s1_id:
+                        if curr_s1_id is not None:
+                            # Catch up any S1 entities that had zero candidates
+                            while curr_s1_idx < len(s1_ids_stream) and s1_ids_stream[curr_s1_idx] < curr_s1_id:
+                                f.write(f"{s1_ids_stream[curr_s1_idx]}\t\n")
+                                curr_s1_idx += 1
+                            f.write(f"{curr_s1_id}\t{','.join(curr_cands)}\n")
+                            if curr_s1_idx < len(s1_ids_stream) and s1_ids_stream[curr_s1_idx] == curr_s1_id:
+                                curr_s1_idx += 1
+                        curr_s1_id = s1_val
+                        curr_cands = [c_val]
+                    else:
+                        curr_cands.append(c_val)
+            
+            if curr_s1_id is not None:
+                while curr_s1_idx < len(s1_ids_stream) and s1_ids_stream[curr_s1_idx] < curr_s1_id:
+                    f.write(f"{s1_ids_stream[curr_s1_idx]}\t\n")
+                    curr_s1_idx += 1
+                f.write(f"{curr_s1_id}\t{','.join(curr_cands)}\n")
+                if curr_s1_idx < len(s1_ids_stream) and s1_ids_stream[curr_s1_idx] == curr_s1_id:
+                    curr_s1_idx += 1
+            
+            # Trailing S1 entities with zero candidates
+            while curr_s1_idx < len(s1_ids_stream):
+                f.write(f"{s1_ids_stream[curr_s1_idx]}\t\n")
+                curr_s1_idx += 1
+
+        con.execute("DROP TABLE IF EXISTS sorted_test_cands;")
     else:
         print(f"\n[7/7] Exporting {u5_stats['candidate_pairs']:,} pairwise candidates to {output_tsv}...")
         con.execute(f"""

@@ -259,6 +259,17 @@ def run_test_inference(
     mb = os.path.getsize(out_matching) / (1024 * 1024)
     print(f"  Exported {len(all_s1_ids):,} entities in {time.time()-t0:.1f}s ({mb:.2f} MB).")
 
+    # Also replicate to outputs/ and PROJECT_ROOT for compatibility
+    for dest_dir in [PROJECT_ROOT / "outputs", PROJECT_ROOT]:
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            import shutil
+            shutil.copy2(out_matching, dest_dir / "matching_results.tsv")
+            shutil.copy2(out_candidate, dest_dir / "candidate_pairs.tsv")
+            print(f"  Replicated matching & candidate files to {dest_dir}")
+        except Exception as e:
+            print(f"  Warning replicating to {dest_dir}: {e}")
+
     # 6. Validate with validator script
     print("\nRunning Submission Validator...")
     val_script = PROJECT_ROOT / "utils" / "validate_submission.py"
