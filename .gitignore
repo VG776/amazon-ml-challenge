@@ -8,3 +8,4 @@ __pycache__/
 output/
 *.tsv
 models/*.pkl
+.DS_Store
